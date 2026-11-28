@@ -2643,9 +2643,9 @@ fn user_response_with_storage_and_owner(
         password_change_required: value.password_change_required,
         storage_bytes,
         storage_quota_bytes,
-        created_at: value.created_at,
-        updated_at: value.updated_at,
-        last_login_at: value.last_login_at,
+        created_at: crate::wire_time::to_wire(value.created_at),
+        updated_at: crate::wire_time::to_wire(value.updated_at),
+        last_login_at: crate::wire_time::to_wire_opt(value.last_login_at),
     }
 }
 
@@ -2672,10 +2672,10 @@ fn device_token_response(value: DeviceToken) -> DeviceTokenResponse {
     DeviceTokenResponse {
         id: value.id,
         name: value.name,
-        created_at: value.created_at,
-        last_used_at: value.last_used_at,
-        expires_at: value.expires_at,
-        revoked_at: value.revoked_at,
+        created_at: crate::wire_time::to_wire(value.created_at),
+        last_used_at: crate::wire_time::to_wire_opt(value.last_used_at),
+        expires_at: crate::wire_time::to_wire_opt(value.expires_at),
+        revoked_at: crate::wire_time::to_wire_opt(value.revoked_at),
     }
 }
 
@@ -2686,10 +2686,10 @@ fn session_response(value: Session, current_token_hash: Option<&str>) -> Session
         user_agent: value.user_agent,
         ip_address: value.ip_address,
         current,
-        created_at: value.created_at,
-        last_used_at: value.last_used_at,
-        expires_at: value.expires_at,
-        revoked_at: value.revoked_at,
+        created_at: crate::wire_time::to_wire(value.created_at),
+        last_used_at: crate::wire_time::to_wire_opt(value.last_used_at),
+        expires_at: crate::wire_time::to_wire(value.expires_at),
+        revoked_at: crate::wire_time::to_wire_opt(value.revoked_at),
     }
 }
 

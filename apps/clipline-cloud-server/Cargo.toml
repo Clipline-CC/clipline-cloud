@@ -13,6 +13,7 @@ axum.workspace = true
 base64.workspace = true
 bytes.workspace = true
 chrono.workspace = true
+jiff.workspace = true
 clipline-cloud-api-types = { path = "../../crates/clipline-cloud-api-types" }
 clipline-cloud-core = { path = "../../crates/clipline-cloud-core" }
 clipline-cloud-db = { path = "../../crates/clipline-cloud-db" }

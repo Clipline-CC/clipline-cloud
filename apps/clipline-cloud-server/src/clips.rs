@@ -660,8 +660,8 @@ fn clip_summary_response(
         game_video_art_url,
         game_id: clip.game_id,
         source_type: clip.source_type,
-        recorded_at: clip.recorded_at,
-        uploaded_at: clip.uploaded_at,
+        recorded_at: crate::wire_time::to_wire_opt(clip.recorded_at),
+        uploaded_at: crate::wire_time::to_wire_opt(clip.uploaded_at),
         duration_ms: clip.duration_ms,
         file_size_bytes: clip.file_size_bytes,
         width: clip.width,
@@ -674,8 +674,8 @@ fn clip_summary_response(
             .as_deref()
             .and_then(|share_id| public_url(public_base, share_id)),
         view_count: clip.view_count,
-        created_at: clip.created_at,
-        updated_at: clip.updated_at,
+        created_at: crate::wire_time::to_wire(clip.created_at),
+        updated_at: crate::wire_time::to_wire(clip.updated_at),
     }
 }
 
@@ -706,8 +706,8 @@ fn clip_detail_response(
         game_id: clip.game_id,
         game_executable: clip.game_executable,
         source_type: clip.source_type,
-        recorded_at: clip.recorded_at,
-        uploaded_at: clip.uploaded_at,
+        recorded_at: crate::wire_time::to_wire_opt(clip.recorded_at),
+        uploaded_at: crate::wire_time::to_wire_opt(clip.uploaded_at),
         duration_ms: clip.duration_ms,
         file_size_bytes: clip.file_size_bytes,
         width: clip.width,
@@ -723,8 +723,8 @@ fn clip_detail_response(
         public_url,
         view_count: clip.view_count,
         markers,
-        created_at: clip.created_at,
-        updated_at: clip.updated_at,
+        created_at: crate::wire_time::to_wire(clip.created_at),
+        updated_at: crate::wire_time::to_wire(clip.updated_at),
     }
 }
 
@@ -735,7 +735,7 @@ fn clip_marker_response(value: ClipMarker) -> ClipMarkerResponse {
         label: value.label,
         timestamp_ms: value.timestamp_ms,
         metadata: value.metadata_json.map(|metadata| metadata.0),
-        created_at: value.created_at,
+        created_at: crate::wire_time::to_wire(value.created_at),
     }
 }
 

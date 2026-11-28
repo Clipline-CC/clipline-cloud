@@ -97,9 +97,12 @@ pub struct UserResponse {
     pub storage_bytes: u64,
     #[serde(default)]
     pub storage_quota_bytes: Option<u64>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
-    pub last_login_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(with = "crate::wire_time")]
+    pub created_at: jiff::Timestamp,
+    #[serde(with = "crate::wire_time")]
+    pub updated_at: jiff::Timestamp,
+    #[serde(default, with = "crate::wire_time::option")]
+    pub last_login_at: Option<jiff::Timestamp>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,10 +155,14 @@ impl fmt::Debug for CreateDeviceTokenResponse {
 pub struct DeviceTokenResponse {
     pub id: String,
     pub name: String,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub last_used_at: Option<chrono::DateTime<chrono::Utc>>,
-    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
-    pub revoked_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(with = "crate::wire_time")]
+    pub created_at: jiff::Timestamp,
+    #[serde(default, with = "crate::wire_time::option")]
+    pub last_used_at: Option<jiff::Timestamp>,
+    #[serde(default, with = "crate::wire_time::option")]
+    pub expires_at: Option<jiff::Timestamp>,
+    #[serde(default, with = "crate::wire_time::option")]
+    pub revoked_at: Option<jiff::Timestamp>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,10 +171,14 @@ pub struct SessionResponse {
     pub user_agent: Option<String>,
     pub ip_address: Option<String>,
     pub current: bool,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub last_used_at: Option<chrono::DateTime<chrono::Utc>>,
-    pub expires_at: chrono::DateTime<chrono::Utc>,
-    pub revoked_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(with = "crate::wire_time")]
+    pub created_at: jiff::Timestamp,
+    #[serde(default, with = "crate::wire_time::option")]
+    pub last_used_at: Option<jiff::Timestamp>,
+    #[serde(with = "crate::wire_time")]
+    pub expires_at: jiff::Timestamp,
+    #[serde(default, with = "crate::wire_time::option")]
+    pub revoked_at: Option<jiff::Timestamp>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -179,7 +190,8 @@ pub struct CreateUploadRequest {
     pub game_id: Option<String>,
     pub game_executable: Option<String>,
     pub source_type: Option<String>,
-    pub recorded_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, with = "crate::wire_time::option")]
+    pub recorded_at: Option<jiff::Timestamp>,
     pub duration_ms: Option<i64>,
     pub file_size_bytes: u64,
     pub checksum_sha256: String,
@@ -242,7 +254,8 @@ pub struct UploadProgressResponse {
     pub progress_basis_points: u16,
     pub failure_reason: Option<String>,
     pub recovery_action: Option<String>,
-    pub expires_at: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "crate::wire_time")]
+    pub expires_at: jiff::Timestamp,
     pub received_parts: Vec<u16>,
     pub missing_parts: Vec<u16>,
 }
@@ -283,7 +296,8 @@ pub struct DirectPartUploadUrlResponse {
     pub part_number: u16,
     pub method: String,
     pub url: String,
-    pub expires_at: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "crate::wire_time")]
+    pub expires_at: jiff::Timestamp,
     pub expected_size_bytes: u64,
     pub headers: Vec<DirectUploadHeader>,
 }
@@ -323,9 +337,11 @@ pub struct ListClipsRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub from: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(with = "crate::wire_time::option")]
+    pub from: Option<jiff::Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub to: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(with = "crate::wire_time::option")]
+    pub to: Option<jiff::Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_duration_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -374,8 +390,10 @@ pub struct ClipSummaryResponse {
     pub game_id: Option<String>,
     #[serde(default)]
     pub source_type: Option<String>,
-    pub recorded_at: Option<chrono::DateTime<chrono::Utc>>,
-    pub uploaded_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, with = "crate::wire_time::option")]
+    pub recorded_at: Option<jiff::Timestamp>,
+    #[serde(default, with = "crate::wire_time::option")]
+    pub uploaded_at: Option<jiff::Timestamp>,
     pub duration_ms: Option<i64>,
     pub file_size_bytes: Option<i64>,
     pub width: Option<i64>,
@@ -386,8 +404,10 @@ pub struct ClipSummaryResponse {
     pub public_url: Option<String>,
     #[serde(default)]
     pub view_count: i64,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "crate::wire_time")]
+    pub created_at: jiff::Timestamp,
+    #[serde(with = "crate::wire_time")]
+    pub updated_at: jiff::Timestamp,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -408,8 +428,10 @@ pub struct ClipDetailResponse {
     pub game_id: Option<String>,
     pub game_executable: Option<String>,
     pub source_type: Option<String>,
-    pub recorded_at: Option<chrono::DateTime<chrono::Utc>>,
-    pub uploaded_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, with = "crate::wire_time::option")]
+    pub recorded_at: Option<jiff::Timestamp>,
+    #[serde(default, with = "crate::wire_time::option")]
+    pub uploaded_at: Option<jiff::Timestamp>,
     pub duration_ms: Option<i64>,
     pub file_size_bytes: Option<i64>,
     pub width: Option<i64>,
@@ -426,8 +448,10 @@ pub struct ClipDetailResponse {
     #[serde(default)]
     pub view_count: i64,
     pub markers: Vec<ClipMarkerResponse>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "crate::wire_time")]
+    pub created_at: jiff::Timestamp,
+    #[serde(with = "crate::wire_time")]
+    pub updated_at: jiff::Timestamp,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -437,10 +461,76 @@ pub struct ClipMarkerResponse {
     pub label: Option<String>,
     pub timestamp_ms: i64,
     pub metadata: Option<serde_json::Value>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "crate::wire_time")]
+    pub created_at: jiff::Timestamp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateVisibilityRequest {
     pub visibility: String,
+}
+
+/// Serde for API timestamps. The public API has always sent chrono's
+/// `DateTime<Utc>` format: RFC 3339 in UTC with a `Z` suffix and fractional
+/// seconds as 0, 3, 6 or 9 digits, whichever is exact. `jiff` would trim
+/// trailing zeros instead, so these helpers keep the wire format byte for
+/// byte. Any RFC 3339 offset is accepted on input.
+pub mod wire_time {
+    use jiff::fmt::temporal::DateTimePrinter;
+    use jiff::Timestamp;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    /// Formats `timestamp` the way the API sends it.
+    pub fn format(timestamp: &Timestamp) -> String {
+        let nanos = timestamp.subsec_nanosecond().unsigned_abs();
+        let digits = if nanos == 0 {
+            0
+        } else if nanos.is_multiple_of(1_000_000) {
+            3
+        } else if nanos.is_multiple_of(1_000) {
+            6
+        } else {
+            9
+        };
+        DateTimePrinter::new()
+            .precision(Some(digits))
+            .timestamp_to_string(timestamp)
+    }
+
+    pub fn serialize<S: Serializer>(
+        timestamp: &Timestamp,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&format(timestamp))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Timestamp, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        value.parse().map_err(serde::de::Error::custom)
+    }
+
+    /// The same format for optional fields. Pair it with `#[serde(default)]`
+    /// so a missing field still reads as `None`.
+    pub mod option {
+        use jiff::Timestamp;
+        use serde::{Deserialize, Deserializer, Serializer};
+
+        pub fn serialize<S: Serializer>(
+            timestamp: &Option<Timestamp>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            match timestamp {
+                Some(timestamp) => serializer.serialize_some(&super::format(timestamp)),
+                None => serializer.serialize_none(),
+            }
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<Timestamp>, D::Error> {
+            Option::<String>::deserialize(deserializer)?
+                .map(|value| value.parse().map_err(serde::de::Error::custom))
+                .transpose()
+        }
+    }
 }
