@@ -160,7 +160,7 @@ impl Repositories {
                     .execute(&mut *transaction)
                     .await?
                     .rows_affected();
-                let cleared = sqlx::query(&crate::postgres_placeholders(
+                let cleared = sqlx::query(crate::postgres_static(
                     "UPDATE jobs
                      SET last_error = NULL, updated_at = ?
                      WHERE last_error IS NOT NULL
@@ -302,14 +302,14 @@ impl Repositories {
             }
             Database::Postgres(pool) => {
                 let mut transaction = pool.begin().await?;
-                let update_sql = crate::postgres_placeholders(
+                let update_sql = crate::postgres_static(
                     "UPDATE clips
                      SET status = 'deleted', deleted_at = ?, updated_at = ?
                      WHERE id = ? AND owner_user_id = ? AND deleted_at IS NULL",
                 );
                 for clip_id in clip_ids {
                     let now = now_utc();
-                    let rows = sqlx::query(&update_sql)
+                    let rows = sqlx::query(update_sql.clone())
                         .bind(now)
                         .bind(now)
                         .bind(clip_id)
@@ -379,13 +379,13 @@ impl Repositories {
             }
             Database::Postgres(pool) => {
                 let mut transaction = pool.begin().await?;
-                let update_sql = crate::postgres_placeholders(
+                let update_sql = crate::postgres_static(
                     "UPDATE clips
                      SET visibility = ?, public_share_id = ?, updated_at = ?
                      WHERE id = ? AND owner_user_id = ? AND status = 'ready' AND deleted_at IS NULL",
                 );
                 for update in updates {
-                    let rows = sqlx::query(&update_sql)
+                    let rows = sqlx::query(update_sql.clone())
                         .bind(visibility)
                         .bind(update.public_share_id.as_deref())
                         .bind(now_utc())
@@ -961,7 +961,7 @@ impl Repositories {
             }
             Database::Postgres(pool) => {
                 let mut transaction = pool.begin().await?;
-                sqlx::query(&crate::postgres_placeholders(UPDATE_SOURCE_METADATA_SQL))
+                sqlx::query(crate::postgres_static(UPDATE_SOURCE_METADATA_SQL))
                     .bind(file_size_bytes)
                     .bind(checksum_sha256)
                     .bind(container)
@@ -975,7 +975,7 @@ impl Repositories {
                     .bind(id)
                     .execute(&mut *transaction)
                     .await?;
-                sqlx::query(&crate::postgres_placeholders(RECORD_VIDEO_OPTIMIZATION_SQL))
+                sqlx::query(crate::postgres_static(RECORD_VIDEO_OPTIMIZATION_SQL))
                     .bind(outcome)
                     .bind(now)
                     .bind(id)
@@ -1518,8 +1518,8 @@ async fn insert_clip_postgres(
     transaction: &mut sqlx::Transaction<'_, Postgres>,
     new: &NewClip,
 ) -> Result<(), sqlx::Error> {
-    let sql = crate::postgres_placeholders(INSERT_CLIP_SQL);
-    let query = sqlx::query(&sql)
+    let sql = crate::postgres_static(INSERT_CLIP_SQL);
+    let query = sqlx::query(sql)
         .bind(&new.id)
         .bind(&new.owner_user_id)
         .bind(new.client_clip_id.as_deref())
@@ -1585,8 +1585,8 @@ async fn insert_upload_session_postgres(
     transaction: &mut sqlx::Transaction<'_, Postgres>,
     new: &NewUploadSession,
 ) -> Result<(), sqlx::Error> {
-    let sql = crate::postgres_placeholders(INSERT_UPLOAD_SESSION_SQL);
-    sqlx::query(&sql)
+    let sql = crate::postgres_static(INSERT_UPLOAD_SESSION_SQL);
+    sqlx::query(sql)
         .bind(&new.id)
         .bind(&new.clip_id)
         .bind(&new.user_id)
@@ -1629,8 +1629,8 @@ async fn insert_clip_marker_postgres(
     transaction: &mut sqlx::Transaction<'_, Postgres>,
     new: &NewClipMarker,
 ) -> Result<(), sqlx::Error> {
-    let sql = crate::postgres_placeholders(INSERT_CLIP_MARKER_SQL);
-    sqlx::query(&sql)
+    let sql = crate::postgres_static(INSERT_CLIP_MARKER_SQL);
+    sqlx::query(sql)
         .bind(&new.id)
         .bind(&new.clip_id)
         .bind(&new.kind)
@@ -1670,8 +1670,8 @@ async fn insert_active_job_postgres(
     transaction: &mut sqlx::Transaction<'_, Postgres>,
     new: &NewJob,
 ) -> Result<(), sqlx::Error> {
-    let sql = crate::postgres_placeholders(INSERT_ACTIVE_JOB_SQL);
-    sqlx::query(&sql)
+    let sql = crate::postgres_static(INSERT_ACTIVE_JOB_SQL);
+    sqlx::query(sql)
         .bind(&new.id)
         .bind(&new.kind)
         .bind(&new.status)
@@ -1968,11 +1968,11 @@ async fn insert_audit_postgres(
     transaction: &mut sqlx::Transaction<'_, Postgres>,
     entry: &NewAuditLogEntry,
 ) -> Result<(), sqlx::Error> {
-    let sql = crate::postgres_placeholders(
+    let sql = crate::postgres_static(
         "INSERT INTO audit_log (id, actor_user_id, action, target_type, target_id, ip_address, metadata_json, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     );
-    sqlx::query(&sql)
+    sqlx::query(sql)
         .bind(&entry.id)
         .bind(entry.actor_user_id.as_deref())
         .bind(&entry.action)

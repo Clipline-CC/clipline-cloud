@@ -87,7 +87,7 @@ impl ClipCursor {
 
 macro_rules! cursor_filter {
     ($name:ident, $backend:ty, $title:expr) => {
-        pub(super) fn $name(builder: &mut QueryBuilder<'_, $backend>, cursor: &ClipCursor) {
+        pub(super) fn $name(builder: &mut QueryBuilder<$backend>, cursor: &ClipCursor) {
             let (column, ascending, nullable) = sort_spec(cursor.sort);
             let column = if column == "title" { $title } else { column };
             let comparison = if ascending { " > " } else { " < " };

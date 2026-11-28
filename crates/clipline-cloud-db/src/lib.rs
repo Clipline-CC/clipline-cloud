@@ -287,27 +287,40 @@ pub(crate) fn postgres_placeholders(sql: &str) -> String {
     out
 }
 
+/// The Postgres form of SQL that is already safe. Only `?` placeholders are
+/// renumbered to `$n`, so the result is exactly as safe as its input.
+pub(crate) fn postgres_sql(sql: &sqlx::SqlStr) -> sqlx::AssertSqlSafe<String> {
+    sqlx::AssertSqlSafe(postgres_placeholders(sql.as_str()))
+}
+
+/// The Postgres form of a static SQL literal. The input is `&'static str`, so
+/// no runtime value can reach the SQL text; values go through binds.
+pub(crate) fn postgres_static(sql: &'static str) -> sqlx::SqlStr {
+    sqlx::SqlSafeStr::into_sql_str(sqlx::AssertSqlSafe(postgres_placeholders(sql)))
+}
+
+// The query macros take any `sqlx::SqlSafeStr`: a static SQL literal as is,
+// or SQL built at runtime wrapped in `sqlx::AssertSqlSafe` at its call site,
+// after confirming no untrusted input is spliced into the text.
 macro_rules! db_execute {
     ($database:expr, $sql:expr, [$($bind:expr),* $(,)?]) => {{
-        let sql = $sql;
-        let sql_ref: &str = sql.as_ref();
+        let sql: sqlx::SqlStr = sqlx::SqlSafeStr::into_sql_str($sql);
         let started = std::time::Instant::now();
         let result = match $database {
             $crate::Database::Sqlite(pool) => {
                 #[allow(unused_mut)]
-                let mut query = sqlx::query(sql_ref);
+                let mut query = sqlx::query(sql.clone());
                 $(query = query.bind($bind);)*
                 query.execute(pool).await.map(|_| ())
             }
             $crate::Database::Postgres(pool) => {
-                let sql = $crate::postgres_placeholders(sql_ref);
                 #[allow(unused_mut)]
-                let mut query = sqlx::query(sql.as_ref());
+                let mut query = sqlx::query($crate::postgres_sql(&sql));
                 $(query = query.bind($bind);)*
                 query.execute(pool).await.map(|_| ())
             }
         };
-        tracing::debug!(event = "db.query", operation = sql_ref.split_whitespace().next().unwrap_or("unknown"),
+        tracing::debug!(event = "db.query", operation = sql.as_str().split_whitespace().next().unwrap_or("unknown"),
             duration_us = started.elapsed().as_micros() as u64, success = result.is_ok());
         result
     }};
@@ -315,25 +328,23 @@ macro_rules! db_execute {
 
 macro_rules! db_execute_rows {
     ($database:expr, $sql:expr, [$($bind:expr),* $(,)?]) => {{
-        let sql = $sql;
-        let sql_ref: &str = sql.as_ref();
+        let sql: sqlx::SqlStr = sqlx::SqlSafeStr::into_sql_str($sql);
         let started = std::time::Instant::now();
         let result = match $database {
             $crate::Database::Sqlite(pool) => {
                 #[allow(unused_mut)]
-                let mut query = sqlx::query(sql_ref);
+                let mut query = sqlx::query(sql.clone());
                 $(query = query.bind($bind);)*
                 query.execute(pool).await.map(|result| result.rows_affected())
             }
             $crate::Database::Postgres(pool) => {
-                let sql = $crate::postgres_placeholders(sql_ref);
                 #[allow(unused_mut)]
-                let mut query = sqlx::query(sql.as_ref());
+                let mut query = sqlx::query($crate::postgres_sql(&sql));
                 $(query = query.bind($bind);)*
                 query.execute(pool).await.map(|result| result.rows_affected())
             }
         };
-        tracing::debug!(event = "db.query", operation = sql_ref.split_whitespace().next().unwrap_or("unknown"),
+        tracing::debug!(event = "db.query", operation = sql.as_str().split_whitespace().next().unwrap_or("unknown"),
             duration_us = started.elapsed().as_micros() as u64, success = result.is_ok());
         result
     }};
@@ -341,25 +352,23 @@ macro_rules! db_execute_rows {
 
 macro_rules! db_fetch_optional {
     ($database:expr, $model:ty, $sql:expr, [$($bind:expr),* $(,)?]) => {{
-        let sql = $sql;
-        let sql_ref: &str = sql.as_ref();
+        let sql: sqlx::SqlStr = sqlx::SqlSafeStr::into_sql_str($sql);
         let started = std::time::Instant::now();
         let result = match $database {
             $crate::Database::Sqlite(pool) => {
                 #[allow(unused_mut)]
-                let mut query = sqlx::query_as::<_, $model>(sql_ref);
+                let mut query = sqlx::query_as::<_, $model>(sql.clone());
                 $(query = query.bind($bind);)*
                 query.fetch_optional(pool).await
             }
             $crate::Database::Postgres(pool) => {
-                let sql = $crate::postgres_placeholders(sql_ref);
                 #[allow(unused_mut)]
-                let mut query = sqlx::query_as::<_, $model>(sql.as_ref());
+                let mut query = sqlx::query_as::<_, $model>($crate::postgres_sql(&sql));
                 $(query = query.bind($bind);)*
                 query.fetch_optional(pool).await
             }
         };
-        tracing::debug!(event = "db.query", operation = sql_ref.split_whitespace().next().unwrap_or("unknown"),
+        tracing::debug!(event = "db.query", operation = sql.as_str().split_whitespace().next().unwrap_or("unknown"),
             duration_us = started.elapsed().as_micros() as u64, success = result.is_ok());
         result
     }};
@@ -367,25 +376,23 @@ macro_rules! db_fetch_optional {
 
 macro_rules! db_fetch_all {
     ($database:expr, $model:ty, $sql:expr, [$($bind:expr),* $(,)?]) => {{
-        let sql = $sql;
-        let sql_ref: &str = sql.as_ref();
+        let sql: sqlx::SqlStr = sqlx::SqlSafeStr::into_sql_str($sql);
         let started = std::time::Instant::now();
         let result = match $database {
             $crate::Database::Sqlite(pool) => {
                 #[allow(unused_mut)]
-                let mut query = sqlx::query_as::<_, $model>(sql_ref);
+                let mut query = sqlx::query_as::<_, $model>(sql.clone());
                 $(query = query.bind($bind);)*
                 query.fetch_all(pool).await
             }
             $crate::Database::Postgres(pool) => {
-                let sql = $crate::postgres_placeholders(sql_ref);
                 #[allow(unused_mut)]
-                let mut query = sqlx::query_as::<_, $model>(sql.as_ref());
+                let mut query = sqlx::query_as::<_, $model>($crate::postgres_sql(&sql));
                 $(query = query.bind($bind);)*
                 query.fetch_all(pool).await
             }
         };
-        tracing::debug!(event = "db.query", operation = sql_ref.split_whitespace().next().unwrap_or("unknown"),
+        tracing::debug!(event = "db.query", operation = sql.as_str().split_whitespace().next().unwrap_or("unknown"),
             duration_us = started.elapsed().as_micros() as u64, success = result.is_ok());
         result
     }};
@@ -430,7 +437,8 @@ mod tests {
             .await
             .expect("connect postgres test database");
 
-        sqlx::query(&create_schema_sql)
+        // Test-only: the schema name is a freshly generated ULID.
+        sqlx::query(sqlx::AssertSqlSafe(create_schema_sql.as_str()))
             .execute(&admin_pool)
             .await
             .expect("create postgres test schema");
@@ -441,7 +449,10 @@ mod tests {
             .after_connect(move |connection, _metadata| {
                 let search_path_sql = search_path_sql.clone();
                 Box::pin(async move {
-                    connection.execute(search_path_sql.as_str()).await?;
+                    // Test-only: the schema name is a freshly generated ULID.
+                    connection
+                        .execute(sqlx::AssertSqlSafe(search_path_sql))
+                        .await?;
                     Ok(())
                 })
             })

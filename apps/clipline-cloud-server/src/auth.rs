@@ -400,7 +400,7 @@ fn login_bucket_retry_after(
 ) -> Option<Duration> {
     let bucket = buckets.get_mut(&key)?;
     bucket.last_seen = now;
-    if now >= bucket.reset_at && bucket.blocked_until.map_or(true, |blocked| blocked <= now) {
+    if now >= bucket.reset_at && bucket.blocked_until.is_none_or(|blocked| blocked <= now) {
         bucket.failures = 0;
         bucket.reset_at = now + LOGIN_LIMIT_WINDOW;
         bucket.blocked_until = None;
@@ -419,7 +419,7 @@ fn record_login_bucket_failure(
 ) {
     make_login_bucket_room(buckets, &[&key]);
     let bucket = buckets.entry(key).or_insert_with(|| new_login_bucket(now));
-    if now >= bucket.reset_at && bucket.blocked_until.map_or(true, |blocked| blocked <= now) {
+    if now >= bucket.reset_at && bucket.blocked_until.is_none_or(|blocked| blocked <= now) {
         *bucket = new_login_bucket(now);
     }
     bucket.last_seen = now;
@@ -2109,7 +2109,7 @@ async fn authenticate(
 }
 
 fn activity_touch_due(last_used_at: Option<DateTime<Utc>>) -> bool {
-    last_used_at.map_or(true, |last| last <= now_utc() - ChronoDuration::minutes(1))
+    last_used_at.is_none_or(|last| last <= now_utc() - ChronoDuration::minutes(1))
 }
 
 pub(crate) async fn optional_auth(

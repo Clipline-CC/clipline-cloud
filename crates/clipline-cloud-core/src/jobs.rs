@@ -710,9 +710,7 @@ impl JobRunner {
             .clips
             .get(&clip.id)
             .await?
-            .map_or(true, |clip| {
-                clip.deleted_at.is_some() || clip.status == "deleted"
-            })
+            .is_none_or(|clip| clip.deleted_at.is_some() || clip.status == "deleted")
         {
             delete_if_present(&self.storage, &thumbnail).await?;
             delete_if_present(&self.storage, &poster).await?;
@@ -881,9 +879,7 @@ impl JobRunner {
                 .clips
                 .get(&clip.id)
                 .await?
-                .map_or(true, |clip| {
-                    clip.deleted_at.is_some() || clip.status == "deleted"
-                })
+                .is_none_or(|clip| clip.deleted_at.is_some() || clip.status == "deleted")
             {
                 delete_if_present(&self.storage, &candidate_key).await?;
                 delete_if_present(&self.storage, &original_key).await?;
@@ -899,9 +895,7 @@ impl JobRunner {
                 .clips
                 .get(&clip.id)
                 .await?
-                .map_or(true, |clip| {
-                    clip.deleted_at.is_some() || clip.status == "deleted"
-                })
+                .is_none_or(|clip| clip.deleted_at.is_some() || clip.status == "deleted")
             {
                 delete_if_present(&self.storage, source_key).await?;
                 delete_if_present(&self.storage, &candidate_key).await?;
@@ -1090,9 +1084,7 @@ impl JobRunner {
             .clips
             .get(&clip.id)
             .await?
-            .map_or(true, |clip| {
-                clip.deleted_at.is_some() || clip.status == "deleted"
-            })
+            .is_none_or(|clip| clip.deleted_at.is_some() || clip.status == "deleted")
         {
             delete_if_present(&self.storage, &target_key).await?;
             return Ok(());
@@ -1127,9 +1119,7 @@ impl JobRunner {
             .clips
             .get(&clip.id)
             .await?
-            .map_or(true, |clip| {
-                clip.deleted_at.is_some() || clip.status == "deleted"
-            })
+            .is_none_or(|clip| clip.deleted_at.is_some() || clip.status == "deleted")
         {
             delete_if_present(&self.storage, &target_key).await?;
             return Ok(());
