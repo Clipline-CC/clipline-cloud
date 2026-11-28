@@ -32,6 +32,11 @@ const MAX_DIMENSION: i64 = 16_384;
 const MAX_FPS: f64 = 1_000.0;
 const DEFAULT_MEMORY_LIMIT_BYTES: u64 = 512 * 1024 * 1024;
 const DEFAULT_PROCESS_LIMIT: u64 = 32;
+/// The sandbox's fixed RLIMIT_STACK. glibc sizes each thread stack from it and
+/// the stacks count against RLIMIT_AS, so inheriting the host's value would make
+/// the address-space budget depend on the host. 8 MiB is the usual Linux default.
+#[cfg(unix)]
+const SANDBOX_STACK_LIMIT_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_MEDIA_STDOUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_MEDIA_STDERR_BYTES: usize = 64 * 1024;
 
@@ -697,6 +702,9 @@ fn harden_command(
                     ));
                 }
             }
+            // Pin the stack limit first: glibc sizes thread stacks from it, and
+            // they count against RLIMIT_AS.
+            set_rlimit(libc::RLIMIT_STACK, SANDBOX_STACK_LIMIT_BYTES)?;
             set_rlimit(libc::RLIMIT_AS, memory_limit_bytes)?;
             // NPROC counts every process/thread of a uid, including the server.
             // Enforce it only when the child uses a separate uid.
@@ -1664,6 +1672,27 @@ libc = ctypes.CDLL(None, use_errno=True)
 assert libc.ptrace(0, 0, 0, 0) == -1 and ctypes.get_errno() == errno.EPERM
 "#,
             secret.to_str().unwrap()
+        );
+        let config = MediaProcessingConfig {
+            sandbox_uid: unsafe { libc::geteuid() },
+            sandbox_gid: unsafe { libc::getegid() },
+            ..Default::default()
+        };
+        run_media_command(&config, "/usr/bin/python3", vec![os("-c"), os(&script)])
+            .await
+            .unwrap();
+    }
+
+    /// glibc sizes every thread stack from RLIMIT_STACK, and those stacks count
+    /// against RLIMIT_AS. A host with a larger limit (GitHub's Ubuntu 26.04
+    /// runners use 16 MiB) made FFmpeg 8's threads exhaust the address-space
+    /// budget, so the sandbox pins the stack limit instead of inheriting it.
+    #[tokio::test]
+    async fn sandbox_pins_the_stack_limit_that_sizes_thread_stacks() {
+        let script = format!(
+            "import resource
+assert resource.getrlimit(resource.RLIMIT_STACK) == ({0}, {0}), resource.getrlimit(resource.RLIMIT_STACK)",
+            SANDBOX_STACK_LIMIT_BYTES
         );
         let config = MediaProcessingConfig {
             sandbox_uid: unsafe { libc::geteuid() },
