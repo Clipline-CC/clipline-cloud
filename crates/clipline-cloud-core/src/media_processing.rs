@@ -703,9 +703,10 @@ fn harden_command(
                 }
             }
             // Pin the stack limit first: glibc sizes thread stacks from it, and
-            // they count against RLIMIT_AS.
-            set_rlimit(libc::RLIMIT_STACK, SANDBOX_STACK_LIMIT_BYTES)?;
-            set_rlimit(libc::RLIMIT_AS, memory_limit_bytes)?;
+            // they count against RLIMIT_AS. Both only ever lower an inherited
+            // hard limit, which an unprivileged worker could not raise.
+            lower_rlimit(libc::RLIMIT_STACK, SANDBOX_STACK_LIMIT_BYTES)?;
+            lower_rlimit(libc::RLIMIT_AS, memory_limit_bytes)?;
             // NPROC counts every process/thread of a uid, including the server.
             // Enforce it only when the child uses a separate uid.
             if drops_uid {
@@ -728,6 +729,28 @@ fn harden_command(
     _scratch: Option<&Path>,
 ) -> std::io::Result<()> {
     Ok(())
+}
+
+/// The limit actually applied for `target`: never above the inherited hard
+/// limit, because an unprivileged process cannot raise its hard limit and the
+/// launch would fail. A lower inherited limit is only more restrictive.
+#[cfg(unix)]
+fn capped_rlimit(target: u64, inherited_hard: u64) -> u64 {
+    target.min(inherited_hard)
+}
+
+/// Sets `resource`'s soft and hard limits to `target`, capped at the inherited
+/// hard limit.
+#[cfg(unix)]
+fn lower_rlimit(resource: libc::__rlimit_resource_t, target: u64) -> std::io::Result<()> {
+    let mut current = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::getrlimit(resource, &mut current) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    set_rlimit(resource, capped_rlimit(target, current.rlim_max as u64))
 }
 
 #[cfg(unix)]
@@ -1363,6 +1386,19 @@ pub async fn cleanup_abandoned_scratch() -> std::io::Result<()> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn sandbox_limits_never_exceed_the_inherited_hard_limit() {
+        let eight_mib = 8 * 1024 * 1024;
+        assert_eq!(
+            capped_rlimit(eight_mib, libc::RLIM_INFINITY as u64),
+            eight_mib
+        );
+        assert_eq!(capped_rlimit(eight_mib, 16 * 1024 * 1024), eight_mib);
+        assert_eq!(capped_rlimit(eight_mib, 4 * 1024 * 1024), 4 * 1024 * 1024);
+        assert_eq!(capped_rlimit(eight_mib, eight_mib), eight_mib);
+    }
+
     #[tokio::test]
     async fn detects_whether_the_mp4_index_precedes_media_data() {
         fn mp4_box(kind: &[u8; 4], payload_len: usize) -> Vec<u8> {
@@ -1689,10 +1725,20 @@ assert libc.ptrace(0, 0, 0, 0) == -1 and ctypes.get_errno() == errno.EPERM
     /// budget, so the sandbox pins the stack limit instead of inheriting it.
     #[tokio::test]
     async fn sandbox_pins_the_stack_limit_that_sizes_thread_stacks() {
+        // A worker whose inherited hard limit is already lower keeps that limit.
+        let mut inherited = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_STACK, &mut inherited) },
+            0
+        );
+        let expected = capped_rlimit(SANDBOX_STACK_LIMIT_BYTES, inherited.rlim_max as u64);
         let script = format!(
             "import resource
 assert resource.getrlimit(resource.RLIMIT_STACK) == ({0}, {0}), resource.getrlimit(resource.RLIMIT_STACK)",
-            SANDBOX_STACK_LIMIT_BYTES
+            expected
         );
         let config = MediaProcessingConfig {
             sandbox_uid: unsafe { libc::geteuid() },
