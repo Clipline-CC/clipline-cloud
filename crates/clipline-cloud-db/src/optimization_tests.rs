@@ -271,7 +271,7 @@ async fn sqlite_default_lists_use_ordering_indexes() {
             " AND (uploaded_at IS NULL) = 0 AND (uploaded_at, id) < ('2026-01-01T00:00:00+00:00', 'anchor') ORDER BY uploaded_at DESC, id DESC LIMIT 61",
             " AND (uploaded_at IS NULL) = 1 AND id < 'anchor' ORDER BY uploaded_at DESC, id DESC LIMIT 61",
         ] {
-            let plan = sqlx::query_as::<_, (i64, i64, i64, String)>(&format!("EXPLAIN QUERY PLAN SELECT * FROM clips WHERE {filter}{suffix}"))
+            let plan = sqlx::query_as::<_, (i64, i64, i64, String)>(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN SELECT * FROM clips WHERE {filter}{suffix}")))
                 .fetch_all(&pool).await.unwrap().into_iter().map(|row| row.3).collect::<Vec<_>>().join(" ");
             assert!(plan.contains(index), "{plan}");
             assert!(!plan.contains("TEMP B-TREE"), "{plan}");

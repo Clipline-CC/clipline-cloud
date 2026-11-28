@@ -1159,7 +1159,7 @@ impl ClipRepository {
         Ok(db_fetch_optional!(
             &self.database,
             Clip,
-            CLIP_SELECT_SQL.to_string() + " WHERE id = ?",
+            clip_select(" WHERE id = ?"),
             [id]
         )?)
     }
@@ -1168,8 +1168,9 @@ impl ClipRepository {
         Ok(db_fetch_optional!(
             &self.database,
             Clip,
-            CLIP_SELECT_SQL.to_string()
-                + " WHERE owner_user_id = ? AND id = ? AND status = 'ready' AND deleted_at IS NULL",
+            clip_select(
+                " WHERE owner_user_id = ? AND id = ? AND status = 'ready' AND deleted_at IS NULL"
+            ),
             [owner_user_id, id]
         )?)
     }
@@ -1182,8 +1183,7 @@ impl ClipRepository {
         Ok(db_fetch_optional!(
             &self.database,
             Clip,
-            CLIP_SELECT_SQL.to_string()
-                + " WHERE owner_user_id = ? AND id = ? AND deleted_at IS NULL",
+            clip_select(" WHERE owner_user_id = ? AND id = ? AND deleted_at IS NULL"),
             [owner_user_id, id]
         )?)
     }
@@ -1220,9 +1220,10 @@ impl ClipRepository {
         Ok(db_fetch_optional!(
             &self.database,
             Clip,
-            CLIP_SELECT_SQL.to_string()
-                + " WHERE owner_user_id = ? AND client_clip_id = ?
-                    AND deleted_at IS NULL AND status <> 'deleted'",
+            clip_select(
+                " WHERE owner_user_id = ? AND client_clip_id = ?
+                    AND deleted_at IS NULL AND status <> 'deleted'"
+            ),
             [owner_user_id, client_clip_id]
         )?)
     }
@@ -1231,10 +1232,9 @@ impl ClipRepository {
         Ok(db_fetch_optional!(
             &self.database,
             Clip,
-            CLIP_SELECT_SQL.to_string()
-                + " WHERE public_share_id = ? AND status = 'ready' AND deleted_at IS NULL
+            clip_select(" WHERE public_share_id = ? AND status = 'ready' AND deleted_at IS NULL
                     AND visibility IN ('public','unlisted')
-                    AND EXISTS (SELECT 1 FROM users WHERE users.id = clips.owner_user_id AND users.is_disabled = FALSE)",
+                    AND EXISTS (SELECT 1 FROM users WHERE users.id = clips.owner_user_id AND users.is_disabled = FALSE)"),
             [public_share_id]
         )?)
     }
@@ -1516,22 +1516,23 @@ impl ClipRepository {
         after_id: &str,
         limit: i64,
     ) -> DbResult<Vec<Clip>> {
-        Ok(db_fetch_all!(&self.database, Clip, CLIP_SELECT_SQL.to_string() + " WHERE status = 'ready' AND deleted_at IS NULL AND storage_key IS NOT NULL AND id > ? ORDER BY id ASC LIMIT ?", [after_id, limit])?)
+        Ok(db_fetch_all!(&self.database, Clip, clip_select(" WHERE status = 'ready' AND deleted_at IS NULL AND storage_key IS NOT NULL AND id > ? ORDER BY id ASC LIMIT ?"), [after_id, limit])?)
     }
 
     pub async fn list_ready_with_storage_key(&self, limit: i64) -> DbResult<Vec<Clip>> {
         Ok(db_fetch_all!(
             &self.database,
             Clip,
-            CLIP_SELECT_SQL.to_string()
-                + " WHERE status = 'ready' AND deleted_at IS NULL AND storage_key IS NOT NULL
-                    ORDER BY updated_at ASC, id ASC LIMIT ?",
+            clip_select(
+                " WHERE status = 'ready' AND deleted_at IS NULL AND storage_key IS NOT NULL
+                    ORDER BY updated_at ASC, id ASC LIMIT ?"
+            ),
             [limit]
         )?)
     }
 
     pub async fn list_deleted_after(&self, after_id: &str, limit: i64) -> DbResult<Vec<Clip>> {
-        Ok(db_fetch_all!(&self.database, Clip, CLIP_SELECT_SQL.to_string() + " WHERE (status = 'deleted' OR deleted_at IS NOT NULL) AND id > ? ORDER BY id ASC LIMIT ?", [after_id, limit])?)
+        Ok(db_fetch_all!(&self.database, Clip, clip_select(" WHERE (status = 'deleted' OR deleted_at IS NOT NULL) AND id > ? ORDER BY id ASC LIMIT ?"), [after_id, limit])?)
     }
 
     pub async fn list_failed_with_reserved_storage_after(
@@ -1539,16 +1540,17 @@ impl ClipRepository {
         after_id: &str,
         limit: i64,
     ) -> DbResult<Vec<Clip>> {
-        Ok(db_fetch_all!(&self.database, Clip, CLIP_SELECT_SQL.to_string() + " WHERE status = 'failed' AND deleted_at IS NULL AND COALESCE(quota_bytes, file_size_bytes, 0) > 0 AND id > ? AND NOT EXISTS (SELECT 1 FROM jobs WHERE target_type = 'clip' AND target_id = clips.id AND status = 'running') ORDER BY id ASC LIMIT ?", [after_id, limit])?)
+        Ok(db_fetch_all!(&self.database, Clip, clip_select(" WHERE status = 'failed' AND deleted_at IS NULL AND COALESCE(quota_bytes, file_size_bytes, 0) > 0 AND id > ? AND NOT EXISTS (SELECT 1 FROM jobs WHERE target_type = 'clip' AND target_id = clips.id AND status = 'running') ORDER BY id ASC LIMIT ?"), [after_id, limit])?)
     }
 
     pub async fn list_ready_sources_after(&self, after: &str, limit: i64) -> DbResult<Vec<Clip>> {
         Ok(db_fetch_all!(
             &self.database,
             Clip,
-            CLIP_SELECT_SQL.to_string()
-                + " WHERE status = 'ready' AND deleted_at IS NULL AND storage_key IS NOT NULL
-                AND id > ? ORDER BY id ASC LIMIT ?",
+            clip_select(
+                " WHERE status = 'ready' AND deleted_at IS NULL AND storage_key IS NOT NULL
+                AND id > ? ORDER BY id ASC LIMIT ?"
+            ),
             [after, limit]
         )?)
     }
@@ -1558,11 +1560,10 @@ impl ClipRepository {
         Ok(db_fetch_optional!(
             &self.database,
             Clip,
-            CLIP_SELECT_SQL.to_string()
-                + " WHERE status = 'ready' AND deleted_at IS NULL AND storage_key IS NOT NULL
+            clip_select(" WHERE status = 'ready' AND deleted_at IS NULL AND storage_key IS NOT NULL
                 AND NOT EXISTS (
                   SELECT 1 FROM clip_video_optimizations WHERE clip_video_optimizations.clip_id = clips.id
-                ) ORDER BY id ASC LIMIT 1",
+                ) ORDER BY id ASC LIMIT 1"),
             []
         )?)
     }
@@ -1603,9 +1604,10 @@ impl ClipRepository {
         Ok(db_fetch_all!(
             &self.database,
             Clip,
-            CLIP_SELECT_SQL.to_string()
-                + " WHERE status = 'deleted' OR deleted_at IS NOT NULL
-                    ORDER BY COALESCE(deleted_at, updated_at) ASC, id ASC LIMIT ?",
+            clip_select(
+                " WHERE status = 'deleted' OR deleted_at IS NOT NULL
+                    ORDER BY COALESCE(deleted_at, updated_at) ASC, id ASC LIMIT ?"
+            ),
             [limit]
         )?)
     }
@@ -1895,7 +1897,13 @@ const CLIP_SELECT_SQL: &str = "SELECT
   poster_key, thumbnail_key, public_share_id, view_count, created_at, updated_at, deleted_at
   FROM clips";
 
-fn push_clip_list_filters_sqlite(builder: &mut QueryBuilder<'_, Sqlite>, params: &ClipListParams) {
+/// `CLIP_SELECT_SQL` followed by a fixed clause. The tail is `&'static str`, so
+/// no runtime value can reach the SQL text; values go through binds.
+fn clip_select(tail: &'static str) -> sqlx::AssertSqlSafe<String> {
+    sqlx::AssertSqlSafe(format!("{CLIP_SELECT_SQL}{tail}"))
+}
+
+fn push_clip_list_filters_sqlite(builder: &mut QueryBuilder<Sqlite>, params: &ClipListParams) {
     builder.push(" WHERE owner_user_id = ");
     builder.push_bind(params.owner_user_id.clone());
     builder.push(" AND deleted_at IS NULL");
@@ -1903,10 +1911,7 @@ fn push_clip_list_filters_sqlite(builder: &mut QueryBuilder<'_, Sqlite>, params:
     push_clip_optional_filters_sqlite(builder, params);
 }
 
-fn push_clip_list_filters_postgres(
-    builder: &mut QueryBuilder<'_, Postgres>,
-    params: &ClipListParams,
-) {
+fn push_clip_list_filters_postgres(builder: &mut QueryBuilder<Postgres>, params: &ClipListParams) {
     builder.push(" WHERE owner_user_id = ");
     builder.push_bind(params.owner_user_id.clone());
     builder.push(" AND deleted_at IS NULL");
@@ -1915,7 +1920,7 @@ fn push_clip_list_filters_postgres(
 }
 
 fn push_public_clip_list_filters_sqlite(
-    builder: &mut QueryBuilder<'_, Sqlite>,
+    builder: &mut QueryBuilder<Sqlite>,
     params: &PublicClipListParams,
 ) {
     builder.push(
@@ -1933,7 +1938,7 @@ fn push_public_clip_list_filters_sqlite(
 }
 
 fn push_public_clip_list_filters_postgres(
-    builder: &mut QueryBuilder<'_, Postgres>,
+    builder: &mut QueryBuilder<Postgres>,
     params: &PublicClipListParams,
 ) {
     builder.push(
@@ -1951,7 +1956,7 @@ fn push_public_clip_list_filters_postgres(
 }
 
 fn push_bulk_clip_filters_sqlite(
-    builder: &mut QueryBuilder<'_, Sqlite>,
+    builder: &mut QueryBuilder<Sqlite>,
     owner_user_id: &str,
     ids: &[String],
     ready_only: bool,
@@ -1970,7 +1975,7 @@ fn push_bulk_clip_filters_sqlite(
 }
 
 fn push_bulk_clip_filters_postgres(
-    builder: &mut QueryBuilder<'_, Postgres>,
+    builder: &mut QueryBuilder<Postgres>,
     owner_user_id: &str,
     ids: &[String],
     ready_only: bool,
@@ -1988,7 +1993,7 @@ fn push_bulk_clip_filters_postgres(
     }
 }
 
-fn push_clip_status_filter_sqlite(builder: &mut QueryBuilder<'_, Sqlite>, params: &ClipListParams) {
+fn push_clip_status_filter_sqlite(builder: &mut QueryBuilder<Sqlite>, params: &ClipListParams) {
     if let Some(status) = &params.status {
         builder.push(" AND status = ");
         builder.push_bind(status.clone());
@@ -1997,10 +2002,7 @@ fn push_clip_status_filter_sqlite(builder: &mut QueryBuilder<'_, Sqlite>, params
     }
 }
 
-fn push_clip_status_filter_postgres(
-    builder: &mut QueryBuilder<'_, Postgres>,
-    params: &ClipListParams,
-) {
+fn push_clip_status_filter_postgres(builder: &mut QueryBuilder<Postgres>, params: &ClipListParams) {
     if let Some(status) = &params.status {
         builder.push(" AND status = ");
         builder.push_bind(status.clone());
@@ -2009,10 +2011,7 @@ fn push_clip_status_filter_postgres(
     }
 }
 
-fn push_clip_optional_filters_sqlite(
-    builder: &mut QueryBuilder<'_, Sqlite>,
-    params: &ClipListParams,
-) {
+fn push_clip_optional_filters_sqlite(builder: &mut QueryBuilder<Sqlite>, params: &ClipListParams) {
     if let Some(game) = &params.game {
         builder.push(" AND (game_id = ");
         builder.push_bind(game.clone());
@@ -2073,7 +2072,7 @@ fn push_clip_optional_filters_sqlite(
 }
 
 fn push_clip_optional_filters_postgres(
-    builder: &mut QueryBuilder<'_, Postgres>,
+    builder: &mut QueryBuilder<Postgres>,
     params: &ClipListParams,
 ) {
     if let Some(game) = &params.game {
@@ -2138,7 +2137,7 @@ fn push_clip_optional_filters_postgres(
 }
 
 fn push_public_clip_optional_filters_sqlite(
-    builder: &mut QueryBuilder<'_, Sqlite>,
+    builder: &mut QueryBuilder<Sqlite>,
     params: &PublicClipListParams,
 ) {
     if let Some(game) = &params.game {
@@ -2169,7 +2168,7 @@ fn push_public_clip_optional_filters_sqlite(
 }
 
 fn push_public_clip_optional_filters_postgres(
-    builder: &mut QueryBuilder<'_, Postgres>,
+    builder: &mut QueryBuilder<Postgres>,
     params: &PublicClipListParams,
 ) {
     if let Some(game) = &params.game {
@@ -2201,11 +2200,7 @@ fn push_public_clip_optional_filters_postgres(
     }
 }
 
-fn push_sqlite_search_candidates(
-    builder: &mut QueryBuilder<'_, Sqlite>,
-    query: &str,
-    pattern: &str,
-) {
+fn push_sqlite_search_candidates(builder: &mut QueryBuilder<Sqlite>, query: &str, pattern: &str) {
     // Short strings have no trigram. NUL is not representable in an FTS phrase;
     // fall back to the authoritative LIKE query for both cases.
     if query.chars().count() < 3 || query.contains('\0') {

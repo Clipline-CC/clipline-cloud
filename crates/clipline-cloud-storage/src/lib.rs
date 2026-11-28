@@ -328,7 +328,7 @@ pub trait StorageBackend: Send + Sync {
     ) -> StorageResult<ObjectPage> {
         let mut objects = self.list_objects(prefix).await?;
         objects.sort_by(|a, b| a.key.as_str().cmp(b.key.as_str()));
-        objects.retain(|object| after.map_or(true, |after| object.key.as_str() > after));
+        objects.retain(|object| after.is_none_or(|after| object.key.as_str() > after));
         let has_more = objects.len() > limit;
         objects.truncate(limit);
         let next_cursor = if has_more {
@@ -354,7 +354,7 @@ pub trait StorageBackend: Send + Sync {
     ) -> StorageResult<MultipartUploadPage> {
         let mut uploads = self.list_multipart_uploads(prefix).await?;
         uploads.sort_by(|a, b| a.upload_id.cmp(&b.upload_id));
-        uploads.retain(|upload| after.map_or(true, |after| upload.upload_id.as_str() > after));
+        uploads.retain(|upload| after.is_none_or(|after| upload.upload_id.as_str() > after));
         let has_more = uploads.len() > limit;
         uploads.truncate(limit);
         let next_cursor = if has_more {
