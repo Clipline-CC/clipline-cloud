@@ -750,7 +750,7 @@ fn lower_rlimit(resource: libc::__rlimit_resource_t, target: u64) -> std::io::Re
     if unsafe { libc::getrlimit(resource, &mut current) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    set_rlimit(resource, capped_rlimit(target, current.rlim_max as u64))
+    set_rlimit(resource, capped_rlimit(target, current.rlim_max))
 }
 
 #[cfg(unix)]
@@ -1390,10 +1390,7 @@ mod tests {
     #[test]
     fn sandbox_limits_never_exceed_the_inherited_hard_limit() {
         let eight_mib = 8 * 1024 * 1024;
-        assert_eq!(
-            capped_rlimit(eight_mib, libc::RLIM_INFINITY as u64),
-            eight_mib
-        );
+        assert_eq!(capped_rlimit(eight_mib, libc::RLIM_INFINITY), eight_mib);
         assert_eq!(capped_rlimit(eight_mib, 16 * 1024 * 1024), eight_mib);
         assert_eq!(capped_rlimit(eight_mib, 4 * 1024 * 1024), 4 * 1024 * 1024);
         assert_eq!(capped_rlimit(eight_mib, eight_mib), eight_mib);
@@ -1734,7 +1731,7 @@ assert libc.ptrace(0, 0, 0, 0) == -1 and ctypes.get_errno() == errno.EPERM
             unsafe { libc::getrlimit(libc::RLIMIT_STACK, &mut inherited) },
             0
         );
-        let expected = capped_rlimit(SANDBOX_STACK_LIMIT_BYTES, inherited.rlim_max as u64);
+        let expected = capped_rlimit(SANDBOX_STACK_LIMIT_BYTES, inherited.rlim_max);
         let script = format!(
             "import resource
 assert resource.getrlimit(resource.RLIMIT_STACK) == ({0}, {0}), resource.getrlimit(resource.RLIMIT_STACK)",
