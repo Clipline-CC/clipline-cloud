@@ -441,7 +441,7 @@ async fn create_upload(
     new_clip.game_id = normalized_optional_ref(request.game_id.as_deref());
     new_clip.game_executable = normalized_optional_ref(request.game_executable.as_deref());
     new_clip.source_type = normalized_optional_ref(request.source_type.as_deref());
-    new_clip.recorded_at = request.recorded_at;
+    new_clip.recorded_at = crate::wire_time::from_wire_opt(request.recorded_at);
     new_clip.duration_ms = request.duration_ms;
     new_clip.file_size_bytes = Some(request.file_size_bytes as i64);
     new_clip.width = request.width;
@@ -762,7 +762,7 @@ async fn create_direct_part_url(
         part_number,
         method: "PUT".to_string(),
         url: presigned.url.to_string(),
-        expires_at: presigned.expires_at,
+        expires_at: crate::wire_time::to_wire(presigned.expires_at),
         expected_size_bytes: expected_size_for_part(&session, part_number)?,
         headers: presigned
             .headers
@@ -1420,7 +1420,7 @@ async fn progress_response(
         ),
         failure_reason: session.failure_reason.clone(),
         recovery_action: recovery_action(session.status.as_str()).map(ToOwned::to_owned),
-        expires_at: session.expires_at,
+        expires_at: crate::wire_time::to_wire(session.expires_at),
         received_parts,
         missing_parts,
     })

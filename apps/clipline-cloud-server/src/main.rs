@@ -12,6 +12,7 @@ mod operator;
 mod steamgriddb;
 mod uploads;
 mod validation;
+mod wire_time;
 
 use std::{
     collections::HashMap,
