@@ -2,6 +2,7 @@ mod admin;
 mod auth;
 mod clips;
 mod config;
+mod db_startup;
 mod error;
 mod health;
 mod limits;
@@ -254,7 +255,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
     let bind_addr = config.bind_addr;
     let process_role = config.process_role;
     let config = Arc::new(config);
-    let database = Database::connect_and_migrate(&config.database_url)
+    let database = db_startup::connect_and_migrate(&config.database_url)
         .await
         .context("failed to connect database and run migrations")?;
 
