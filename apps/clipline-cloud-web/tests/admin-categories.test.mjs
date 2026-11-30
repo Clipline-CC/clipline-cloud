@@ -1,7 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-const { categoryRequestBody, gameCategoryPath, mergeTargets, steamGridDbPreviewUrl, steamGridDbStatus } = await import(
+const {
+  STEAMGRIDDB_API_KEY_URL,
+  SteamGridDbSetupHint,
+  categoryRequestBody,
+  gameCategoryPath,
+  mergeTargets,
+  steamGridDbPreviewUrl,
+  steamGridDbStatus,
+} = await import(
   "../src/pages/admin/categories.js"
 );
 
@@ -65,4 +73,32 @@ test("SteamGridDB candidate previews stay on the Clipline origin", () => {
     steamGridDbPreviewUrl(5258, "logo", 99),
     "/api/v1/admin/game-categories/steamgriddb/games/5258/artwork/logo/99/preview"
   );
+});
+
+function collect(vnode, out = { text: [], hrefs: [] }) {
+  if (vnode == null || typeof vnode === "boolean") return out;
+  if (typeof vnode === "string" || typeof vnode === "number") {
+    out.text.push(String(vnode));
+    return out;
+  }
+  if (Array.isArray(vnode)) {
+    vnode.forEach((child) => collect(child, out));
+    return out;
+  }
+  if (vnode.props?.href) out.hrefs.push(vnode.props.href);
+  collect(vnode.props?.children, out);
+  return out;
+}
+
+test("SteamGridDB setup hint names the server setting for Railway and self-hosted installs", () => {
+  const { text, hrefs } = collect(SteamGridDbSetupHint());
+  const copy = text.join("");
+  assert.match(copy, /CLIPLINE_STEAMGRIDDB_API_KEY/);
+  assert.match(copy, /CLIPLINE_STEAMGRIDDB_API_KEY_FILE/);
+  assert.match(copy, /Railway/);
+  assert.match(copy, /Docker Compose/);
+  assert.match(copy, /\.env/);
+  assert.doesNotMatch(copy, /API key file to enable/);
+  assert.deepEqual(hrefs, [STEAMGRIDDB_API_KEY_URL]);
+  assert.equal(STEAMGRIDDB_API_KEY_URL, "https://www.steamgriddb.com/profile/preferences/api");
 });

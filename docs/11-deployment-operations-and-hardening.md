@@ -126,9 +126,12 @@ S3 mode adds the `CLIPLINE_S3_*` block and sets `CLIPLINE_STORAGE_BACKEND: s3`. 
   binds MinIO to `127.0.0.1`, and is not the production object-storage path.
 
 `_FILE` secret variants are supported everywhere and preferred over inline passwords.
-SteamGridDB-backed category matching is optional; configure it with
-`CLIPLINE_STEAMGRIDDB_API_KEY_FILE` and mount the key as a read-only Docker secret. The key is used
-only for administrator-initiated game/artwork lookups and is never returned to the browser.
+SteamGridDB-backed category matching is optional. Get a free key from
+<https://www.steamgriddb.com/profile/preferences/api> and set `CLIPLINE_STEAMGRIDDB_API_KEY` in the
+Compose `.env` file (every topology passes it through), or set `CLIPLINE_STEAMGRIDDB_API_KEY_FILE` to
+a mounted read-only secret file. On Railway, add it to the Clipline Cloud service's variables. The key
+is used only for game/artwork lookups and is never returned to the browser; without it, categories
+fall back to text and initials.
 
 The Caddy profile defaults Caddy to `172.30.0.2` and sets `CLIPLINE_TRUSTED_PROXY_HOPS` from the
 same `CLIPLINE_CADDY_IP` value. If the default `172.30.0.0/24` subnet overlaps an existing Docker
