@@ -77,7 +77,7 @@ GET /.well-known/clipline-cloud
 {
   "name": "Clipline Cloud",
   "api_version": "v1",
-  "server_version": "1.3.7",
+  "server_version": "1.3.8",
   "min_client_version": "0.1.0",
   "public_url": "https://clips.example.com",
   "features": {
