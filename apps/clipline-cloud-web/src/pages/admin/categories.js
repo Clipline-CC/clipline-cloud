@@ -38,6 +38,20 @@ export function categoryRequestBody({ displayName, steamGameId, selectedArtworks
   };
 }
 
+export const STEAMGRIDDB_API_KEY_URL = "https://www.steamgriddb.com/profile/preferences/api";
+
+// The key is server configuration, so the steps name the setting for each way Clipline Cloud runs.
+export function SteamGridDbSetupHint() {
+  return html`<div class="steamgriddb-setup-hint muted">
+    <p><strong>SteamGridDB is not configured.</strong> Game search and artwork need a free SteamGridDB API key.</p>
+    <ol>
+      <li>Get a key from <a href=${STEAMGRIDDB_API_KEY_URL} target="_blank" rel="noopener noreferrer">SteamGridDB → Preferences → API</a>.</li>
+      <li>Set it as <code>CLIPLINE_STEAMGRIDDB_API_KEY</code> on the server: on Railway, in the Clipline Cloud service's Variables; with Docker Compose, in your <code>.env</code> file. You can also point <code>CLIPLINE_STEAMGRIDDB_API_KEY_FILE</code> at a secret file.</li>
+      <li>Redeploy or restart Clipline Cloud.</li>
+    </ol>
+  </div>`;
+}
+
 export function steamGridDbStatus(category, configured) {
   if (!configured) return "Not configured";
   return category?.steamgriddb_game_id ? "Matched" : "Not matched";
@@ -76,6 +90,7 @@ export function AdminCategories({ data, reload, categoryId }) {
 
   return html`<section class="admin-card">
     <div class="admin-section-heading"><div><p class="kicker">Library taxonomy</p><h2>Game categories</h2></div></div>
+    ${data && !data.steamgriddb_configured && html`<${SteamGridDbSetupHint} />`}
     ${categories.length === 0
       ? html`<p class="muted">Categories appear automatically when clips report a game name.</p>`
       : html`<div class="table-wrap"><table class="lib-table admin-category-table">
@@ -349,7 +364,7 @@ function AdminCategoryEditor({ data, reload, editing, categories }) {
           ${steamGameId && html`<span class="steamgriddb-selected">SteamGridDB #${steamGameId}
             <button class="btn btn-small" type="button" onClick=${clearSteamGame}>Clear match</button>
           </span>`}
-        </label>` : html`<p class="muted"><strong>SteamGridDB is not configured.</strong> Set the API key file to enable matching and artwork.</p>`}
+        </label>` : html`<${SteamGridDbSetupHint} />`}
         ${steamGameId && html`<div class="category-artwork-slots">
           ${Object.entries(ARTWORK_SLOTS).map(([slot, config]) => html`<${ArtworkSlotField}
             key=${slot}
