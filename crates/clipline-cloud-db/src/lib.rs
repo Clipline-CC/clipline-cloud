@@ -36,6 +36,37 @@ pub enum DbError {
     Migrate(#[from] sqlx::migrate::MigrateError),
 }
 
+impl DbError {
+    /// Whether this error means the database is not reachable *yet* — its hostname does not
+    /// resolve, it refuses or drops connections, or it reports that it is starting up or shutting
+    /// down — rather than a configuration or schema mistake that retrying cannot fix.
+    ///
+    /// A freshly provisioned database (for example a one-click Railway deploy, where the app and
+    /// Postgres start together) goes through all of these states before it accepts connections.
+    pub fn is_transient_startup_error(&self) -> bool {
+        match self {
+            Self::Sqlx(error)
+            | Self::Migrate(
+                sqlx::migrate::MigrateError::Execute(error)
+                | sqlx::migrate::MigrateError::ExecuteMigration(error, _),
+            ) => sqlx_error_is_transient(error),
+            _ => false,
+        }
+    }
+}
+
+fn sqlx_error_is_transient(error: &sqlx::Error) -> bool {
+    match error {
+        sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut => true,
+        // SQLSTATE class 08 (connection exception), 57P01-57P03 (shutting down / starting up),
+        // and 53300 (too many connections, common while a restarting server drains).
+        sqlx::Error::Database(error) => error.code().is_some_and(|code| {
+            code.starts_with("08") || code.starts_with("57P") || code == "53300"
+        }),
+        _ => false,
+    }
+}
+
 pub type DbResult<T> = Result<T, DbError>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3309,3 +3340,46 @@ mod regression_tests;
 
 #[cfg(test)]
 mod optimization_tests;
+
+#[cfg(test)]
+mod transient_startup_error_tests {
+    use std::io;
+
+    use sqlx::migrate::MigrateError;
+
+    use super::DbError;
+
+    fn io_error(kind: io::ErrorKind, message: &str) -> sqlx::Error {
+        sqlx::Error::Io(io::Error::new(kind, message))
+    }
+
+    #[test]
+    fn unreachable_or_starting_databases_are_transient() {
+        for error in [
+            DbError::Sqlx(sqlx::Error::Io(io::Error::other(
+                "failed to lookup address information",
+            ))),
+            DbError::Sqlx(io_error(io::ErrorKind::ConnectionRefused, "refused")),
+            DbError::Sqlx(io_error(io::ErrorKind::ConnectionReset, "reset")),
+            DbError::Sqlx(sqlx::Error::PoolTimedOut),
+            DbError::Migrate(MigrateError::Execute(io_error(
+                io::ErrorKind::UnexpectedEof,
+                "server closed the connection",
+            ))),
+        ] {
+            assert!(error.is_transient_startup_error(), "{error}");
+        }
+    }
+
+    #[test]
+    fn configuration_and_migration_mistakes_fail_fast() {
+        for error in [
+            DbError::UnsupportedDatabaseUrl("mysql://db".to_string()),
+            DbError::Sqlx(sqlx::Error::Configuration("bad url".into())),
+            DbError::Sqlx(sqlx::Error::Protocol("bad message".to_string())),
+            DbError::Migrate(MigrateError::VersionMismatch(1)),
+        ] {
+            assert!(!error.is_transient_startup_error(), "{error}");
+        }
+    }
+}
