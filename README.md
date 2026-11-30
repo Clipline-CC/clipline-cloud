@@ -18,8 +18,8 @@ The easiest path is the Railway template:
 
 Follow the public docs:
 
-- [Railway guide](https://dain98.github.io/clipline-docs/clipline-cloud/railway)
-- [Docker Compose / VPS self-hosting guide](https://dain98.github.io/clipline-docs/clipline-cloud/self-hosting)
+- [Railway guide](https://clipline-cc.github.io/clipline-docs/clipline-cloud/railway)
+- [Docker Compose / VPS self-hosting guide](https://clipline-cc.github.io/clipline-docs/clipline-cloud/self-hosting)
 
 ## Current Release
 
