@@ -472,18 +472,38 @@ pub async fn ensure_first_admin(
         .bootstrap_admin_username
         .clone()
         .unwrap_or_else(|| "admin".to_string());
-    let password = match &config.bootstrap_admin_password {
-        Some(password) => password.clone(),
+    // A bootstrap password that breaks the password policy must not stop the server from
+    // starting: one-click hosts (Railway) restart a failing process forever and the deploy never
+    // becomes healthy. Accept a short password but force its replacement at first login; a
+    // password too long to ever log in with is swapped for a one-time password in the logs.
+    let configured_password = match config.bootstrap_admin_password.as_deref() {
+        Some(password) if password.len() > MAX_PASSWORD_LEN => {
+            warn!(
+                event = "owner.bootstrap.password_unusable",
+                max_bytes = MAX_PASSWORD_LEN,
+                message = "CLIPLINE_BOOTSTRAP_ADMIN_PASSWORD is too long to log in with; generating a one-time password instead"
+            );
+            None
+        }
+        other => other,
+    };
+    let generated_password = configured_password.is_none();
+    let password = match configured_password {
+        Some(password) => password.to_string(),
         None => generate_one_time_password(),
     };
-    let generated_password = config.bootstrap_admin_password.is_none();
-    validate_new_password(&password).map_err(|error| {
-        anyhow::anyhow!("invalid bootstrap admin password: {}", error.message())
-    })?;
+    let password_change_required = generated_password || password.len() < MIN_PASSWORD_LEN;
+    if !generated_password && password_change_required {
+        warn!(
+            event = "owner.bootstrap.password_too_short",
+            min_length = MIN_PASSWORD_LEN,
+            message = "CLIPLINE_BOOTSTRAP_ADMIN_PASSWORD is shorter than the password minimum; it works for the first login, which then requires choosing a new password"
+        );
+    }
     let password_hash =
         hash_password(&password).map_err(|error| anyhow::anyhow!(error.message().to_string()))?;
     let mut bootstrap_user = NewUser::new(&username, password_hash, "admin");
-    bootstrap_user.password_change_required = generated_password;
+    bootstrap_user.password_change_required = password_change_required;
     let user = repositories.users.create(&bootstrap_user).await?;
     repositories.settings.set_owner_user_id(&user.id).await?;
 
@@ -2772,22 +2792,44 @@ mod tests {
         assert_eq!(login_username_key(&"x".repeat(100_000)).len(), 69);
     }
 
-    #[tokio::test]
-    async fn bootstrap_rejects_invalid_passwords_before_creating_owner() {
+    async fn bootstrap_owner_with_password(password: &str) -> (TestApp, User) {
         let app = test_app().await;
         let mut config = (*app.state.config).clone();
-        for password in ["", "short", &"x".repeat(MAX_PASSWORD_LEN + 1)] {
-            config.bootstrap_admin_password = Some(password.to_string());
-            assert!(ensure_first_admin(&config, &app.state.repositories)
-                .await
-                .is_err());
-            assert_eq!(app.state.repositories.users.count_all().await.unwrap(), 0);
-        }
-        config.bootstrap_admin_password = Some("valid-bootstrap-password".to_string());
+        config.bootstrap_admin_password = Some(password.to_string());
         ensure_first_admin(&config, &app.state.repositories)
             .await
-            .unwrap();
-        assert_eq!(app.state.repositories.users.count_all().await.unwrap(), 1);
+            .expect("a bad bootstrap password must not stop the server from starting");
+        let owner = app
+            .state
+            .repositories
+            .users
+            .first_admin()
+            .await
+            .unwrap()
+            .expect("bootstrap creates an owner");
+        (app, owner)
+    }
+
+    #[tokio::test]
+    async fn bootstrap_accepts_a_valid_password_as_is() {
+        let (_app, owner) = bootstrap_owner_with_password("valid-bootstrap-password").await;
+        assert!(verify_password("valid-bootstrap-password", &owner.password_hash).unwrap());
+        assert!(!owner.password_change_required);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_accepts_a_short_password_but_requires_replacement() {
+        let (_app, owner) = bootstrap_owner_with_password("short").await;
+        assert!(verify_password("short", &owner.password_hash).unwrap());
+        assert!(owner.password_change_required);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_replaces_an_unusable_long_password_with_a_one_time_password() {
+        let too_long = "x".repeat(MAX_PASSWORD_LEN + 1);
+        let (_app, owner) = bootstrap_owner_with_password(&too_long).await;
+        assert!(!verify_password(&too_long, &owner.password_hash).unwrap());
+        assert!(owner.password_change_required);
     }
 
     #[tokio::test]
