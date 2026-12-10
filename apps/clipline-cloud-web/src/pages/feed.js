@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { html } from "../lib/html.js";
 import { api } from "../lib/api.js";
-import { navigate } from "../lib/router.js";
+import { cameFromHistory, navigate } from "../lib/router.js";
 import { useApiResource } from "../lib/use-api-resource.js";
 import { formatDuration, formatViews } from "../lib/format.js";
 import { publicMediaPath, publicPosterPath, publicThumbPath } from "../lib/media.js";
@@ -61,11 +61,17 @@ export function feedGameChips(games, activeGame, max = MAX_GAME_CHIPS) {
   return { chips, extraGameCount };
 }
 
+// Outlives FeedPage so Back from a clip or profile restores the loaded batches
+// and scroll position. ponytail: only the last-viewed feed is kept.
+let feedSnapshot = null; // { key, firstPage, clips, next, scrollY }
+
 // Infinite scroll: the first page comes from useApiResource; later pages are
 // appended as the sentinel below the grid nears the viewport. Everything resets
 // when the filter (and so the first-page URL) changes.
-function useMoreClips(feedResource, query, firstPage) {
-  const [more, setMore] = useState({ key: feedResource, clips: [], next: undefined, error: null });
+function useMoreClips(feedResource, query, firstPage, restore) {
+  const [more, setMore] = useState(() => restore
+    ? { key: feedResource, clips: restore.clips, next: restore.next, error: null }
+    : { key: feedResource, clips: [], next: undefined, error: null });
   const loading = useRef(null);
   const current = more.key === feedResource ? more : { key: feedResource, clips: [], next: undefined, error: null };
   const next = current.next === undefined ? firstPage?.next_cursor || null : current.next;
@@ -88,7 +94,7 @@ function useMoreClips(feedResource, query, firstPage) {
     );
   }, [feedResource, next]);
 
-  return { clips: current.clips, hasMore: Boolean(next), error: current.error, loadMore };
+  return { clips: current.clips, next, hasMore: Boolean(next), error: current.error, loadMore };
 }
 
 function ScrollSentinel({ onVisible }) {
@@ -112,8 +118,27 @@ export function FeedPage({ route }) {
     game: route.name === "publicGame" ? route.game : route.query?.game || "",
   };
   const feedResource = `/api/v1/public/clips?${publicFeedParams(query)}`;
-  const { data, error } = useApiResource(feedResource);
-  const more = useMoreClips(feedResource, query, data);
+  const [restore] = useState(() =>
+    cameFromHistory() && feedSnapshot?.key === feedResource ? feedSnapshot : null);
+  const restoring = restore?.key === feedResource ? restore : null;
+  const { data, error } = useApiResource(feedResource, 0, restoring?.firstPage || null);
+  const more = useMoreClips(feedResource, query, data, restoring);
+
+  useLayoutEffect(() => {
+    if (restoring) window.scrollTo(0, restoring.scrollY);
+  }, []);
+  useEffect(() => {
+    if (!data) return;
+    const scrollY = feedSnapshot?.key === feedResource ? feedSnapshot.scrollY : 0;
+    feedSnapshot = { key: feedResource, firstPage: data, clips: more.clips, next: more.next, scrollY };
+  }, [feedResource, data, more.clips, more.next]);
+  useEffect(() => {
+    const onScroll = () => {
+      if (feedSnapshot?.key === feedResource) feedSnapshot.scrollY = window.scrollY;
+    };
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => window.removeEventListener("scroll", onScroll);
+  }, [feedResource]);
   const { data: gameData } = useApiResource("/api/v1/public/games", 0, { games: [] });
   const games = gameData?.games || [];
 
