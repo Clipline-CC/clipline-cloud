@@ -2515,6 +2515,10 @@ mod tests {
             );
             clips.push(repositories.clips.create(&clip).await.expect("clip"));
         }
+        // The backfill walks clips in id order, and ULIDs minted in the same
+        // millisecond sort randomly, so order the two candidates by id.
+        clips[1..].sort_by(|a, b| a.id.cmp(&b.id));
+        let (first, second) = (clips[1].title.clone(), clips[2].title.clone());
         repositories
             .clips
             .record_video_optimization(&clips[0].id, "reencoded")
@@ -2559,10 +2563,10 @@ mod tests {
         };
 
         runner.backfill_optimize_video(&backfill).await.unwrap();
-        assert_eq!(active_optimize_targets().await, vec!["first"]);
+        assert_eq!(active_optimize_targets().await, vec![first.as_str()]);
         // An optimization in flight holds the backfill back.
         runner.backfill_optimize_video(&backfill).await.unwrap();
-        assert_eq!(active_optimize_targets().await, vec!["first"]);
+        assert_eq!(active_optimize_targets().await, vec![first.as_str()]);
         // A job that ends without an outcome leaves its clip eligible again.
         let unfinished = repositories
             .jobs
@@ -2572,9 +2576,9 @@ mod tests {
             .unwrap();
         repositories.jobs.delete(&unfinished.id).await.unwrap();
         runner.backfill_optimize_video(&backfill).await.unwrap();
-        assert_eq!(active_optimize_targets().await, vec!["first"]);
+        assert_eq!(active_optimize_targets().await, vec![first.as_str()]);
 
-        for (finished, next) in [(1, vec!["second"]), (2, Vec::<&str>::new())] {
+        for (finished, next) in [(1, vec![second.as_str()]), (2, Vec::<&str>::new())] {
             let job = repositories
                 .jobs
                 .get_active_by_kind_and_target(
