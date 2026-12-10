@@ -1,5 +1,6 @@
-import { useRef } from "preact/hooks";
+import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { html } from "../lib/html.js";
+import { api } from "../lib/api.js";
 import { navigate } from "../lib/router.js";
 import { useApiResource } from "../lib/use-api-resource.js";
 import { formatDuration, formatViews } from "../lib/format.js";
@@ -37,7 +38,6 @@ export function publicFeedParams(query) {
     params.set(isGameCategoryId(query.game) ? "game_category_id" : "game", query.game);
   }
   if (query.q) params.set("q", query.q);
-  if (Number(query.page) > 1) params.set("page", String(query.page));
   if (query.cursor) params.set("cursor", query.cursor);
   return params;
 }
@@ -61,27 +61,63 @@ export function feedGameChips(games, activeGame, max = MAX_GAME_CHIPS) {
   return { chips, extraGameCount };
 }
 
+// Infinite scroll: the first page comes from useApiResource; later pages are
+// appended as the sentinel below the grid nears the viewport. Everything resets
+// when the filter (and so the first-page URL) changes.
+function useMoreClips(feedResource, query, firstPage) {
+  const [more, setMore] = useState({ key: feedResource, clips: [], next: undefined, error: null });
+  const loading = useRef(null);
+  const current = more.key === feedResource ? more : { key: feedResource, clips: [], next: undefined, error: null };
+  const next = current.next === undefined ? firstPage?.next_cursor || null : current.next;
+
+  const loadMore = useCallback(() => {
+    if (!next || loading.current === feedResource) return;
+    const key = feedResource;
+    loading.current = key;
+    const done = () => { if (loading.current === key) loading.current = null; };
+    api(`/api/v1/public/clips?${publicFeedParams({ ...query, cursor: next })}`).then(
+      (page) => {
+        done();
+        setMore((s) => ({ key, clips: [...(s.key === key ? s.clips : []), ...(page?.clips || [])],
+          next: page?.next_cursor || null, error: null }));
+      },
+      (error) => {
+        done();
+        setMore((s) => ({ ...(s.key === key ? s : { key, clips: [] }), next, error }));
+      }
+    );
+  }, [feedResource, next]);
+
+  return { clips: current.clips, hasMore: Boolean(next), error: current.error, loadMore };
+}
+
+function ScrollSentinel({ onVisible }) {
+  const ref = useRef(null);
+  useEffect(() => {
+    if (!ref.current || typeof IntersectionObserver === "undefined") return undefined;
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((e) => e.isIntersecting)) onVisible();
+    }, { rootMargin: "800px 0px" });
+    observer.observe(ref.current);
+    return () => observer.disconnect();
+  }, [onVisible]);
+  return html`<div ref=${ref} class="feed-more" aria-hidden="true"></div>`;
+}
+
 export function FeedPage({ route }) {
   const query = {
     sort: "uploaded_at_desc",
-    page: 1,
     q: "",
     ...route.query,
     game: route.name === "publicGame" ? route.game : route.query?.game || "",
   };
-  const cursorKey = JSON.stringify([query.sort, query.game, query.q]);
-  const cursors = useRef({ key: cursorKey, pages: new Map() });
-  if (cursors.current.key !== cursorKey) cursors.current = { key: cursorKey, pages: new Map() };
-  const page = Math.max(1, Number(query.page || 1));
-  if (!query.cursor) query.cursor = cursors.current.pages.get(page);
   const feedResource = `/api/v1/public/clips?${publicFeedParams(query)}`;
   const { data, error } = useApiResource(feedResource);
+  const more = useMoreClips(feedResource, query, data);
   const { data: gameData } = useApiResource("/api/v1/public/games", 0, { games: [] });
   const games = gameData?.games || [];
 
-  if (data?.next_cursor) cursors.current.pages.set(page + 1, data.next_cursor);
-  const setQ = (patch) => navigate(feedPath({ ...query, page: 1, cursor: null,
-    ...patch, ...(patch.page ? { cursor: cursors.current.pages.get(patch.page) || null } : {}) }));
+  const setQ = (patch) => navigate(feedPath({ ...query, ...patch }));
 
   if (error) {
     return html`<main class="page">
@@ -89,8 +125,8 @@ export function FeedPage({ route }) {
     </main>`;
   }
 
-  const clips = data?.clips;
-  const hasFilter = Boolean(query.game || query.q) || Number(query.page) > 1;
+  const clips = data?.clips && [...data.clips, ...more.clips];
+  const hasFilter = Boolean(query.game || query.q);
   const isDefaultView = !hasFilter;
 
   const { chips: gameChips, extraGameCount } = feedGameChips(games, query.game);
@@ -130,7 +166,12 @@ export function FeedPage({ route }) {
               href=${shareHref(c)} showAuthor />`
           )}
         </div>
-        ${pager(data, query, setQ)}
+        ${more.error
+          ? html`<div class="feed-more">
+              <span class="muted">Couldn't load more clips.</span>
+              <button class="btn" type="button" onClick=${more.loadMore}>Retry</button>
+            </div>`
+          : more.hasMore && html`<${ScrollSentinel} onVisible=${more.loadMore} />`}
       `}
   </main>`;
 }
@@ -176,18 +217,13 @@ function shareHref(clip) {
 // Keep public feed URLs compact: the default sort is omitted; a `q` filter routes to /search
 // (carrying `game` along as a query param if present); a bare `game` filter
 // routes to /game/<name>; otherwise falls back to /search or / when empty.
-export function feedPath({ sort = "uploaded_at_desc", game = "", q = "", page = 1, cursor = null } = {}) {
+export function feedPath({ sort = "uploaded_at_desc", game = "", q = "" } = {}) {
   const params = new URLSearchParams();
   const normalizedSort = sort || "uploaded_at_desc";
   const normalizedGame = String(game || "").trim();
   const normalizedQuery = String(q || "").trim();
-  if (cursor && Number(page) > 1) params.set("cursor", cursor);
-  const normalizedPage = Math.max(1, Math.floor(Number(page || 1)) || 1);
   if (normalizedSort !== "uploaded_at_desc") {
     params.set("sort", normalizedSort);
-  }
-  if (normalizedPage > 1) {
-    params.set("page", String(normalizedPage));
   }
   if (normalizedQuery) {
     params.set("q", normalizedQuery);
@@ -202,18 +238,4 @@ export function feedPath({ sort = "uploaded_at_desc", game = "", q = "", page = 
   }
   const query = params.toString();
   return query ? `/search?${query}` : "/";
-}
-
-// Pager navigation is URL-backed so browser history preserves the current page.
-function pager(data, query, setQ) {
-  const currentPage = Math.max(1, Math.floor(Number(query.page || 1)) || 1);
-  const hasMore = Boolean(data?.has_more);
-  if (currentPage <= 1 && !hasMore) return "";
-  return html`<nav class="pager" aria-label="Public clip pages">
-    <button class="btn" type="button" disabled=${currentPage <= 1}
-      onClick=${() => setQ({ page: currentPage - 1 })}>Previous</button>
-    <span class="muted">Page ${currentPage}</span>
-    <button class="btn" type="button" disabled=${!hasMore}
-      onClick=${() => setQ({ page: currentPage + 1 })}>Next</button>
-  </nav>`;
 }

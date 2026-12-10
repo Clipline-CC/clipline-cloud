@@ -131,6 +131,8 @@ body { margin: 0; }
 .ui .clip-card .card-title a:hover { color: var(--highlight); }
 .ui .clip-card .card-meta { margin: 0; font-size: 11.5px; color: var(--muted); }
 .ui .clip-card .card-meta em { color: var(--highlight); font-style: normal; }
+.ui .clip-card .card-author { color: inherit; text-decoration: none; }
+.ui .clip-card .card-author:hover { color: var(--ink); text-decoration: underline; }
 
 .ui .card-vis { position: absolute; left: 8px; top: 8px; }
 
@@ -167,7 +169,7 @@ body { margin: 0; }
 .ui .empty h3 { margin: 0; font-size: 15px; font-weight: 600; color: var(--ink); }
 .ui .empty p { max-width: 320px; margin: 0; font-size: 12.5px; }
 
-/* Feed page: hero spotlight, toolbar, pager */
+/* Feed page: hero spotlight, toolbar, load-more */
 .ui .hero { display: grid; grid-template-columns: 1.6fr 1fr; gap: 18px; margin-bottom: 22px; }
 .ui .hero-main { position: relative; display: block; aspect-ratio: 16 / 8.4; border-radius: 10px;
   overflow: hidden; background: var(--surface); }
@@ -205,6 +207,8 @@ body { margin: 0; }
   margin-left: auto; }
 
 .ui .pager { display: flex; align-items: center; justify-content: center; gap: 14px; margin-top: 24px; }
+.ui .feed-more { display: flex; justify-content: center; gap: 10px; align-items: center; min-height: 48px;
+  margin-top: 16px; }
 
 /* Games index */
 .ui .game-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 220px)); gap: 18px; }
@@ -303,7 +307,7 @@ body { margin: 0; }
 .ui .watch-heading-content { position: relative; z-index: 2; width: 100%; }
 .ui .watch-heading.has-game-art .watch-heading-content { text-shadow: 0 2px 5px #000, 0 0 14px #000,
   0 0 28px #000, 0 0 48px #000; }
-.ui .watch-titlerow { margin: 0 0 8px; }
+.ui .watch-titlerow { margin: 0 0 10px; }
 .ui .watch-titlerow h1 { margin: 0; font-size: 19px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
 .ui .watch-title-input { width: 100%; font-size: 19px; font-weight: 700; }
 
@@ -315,7 +319,7 @@ body { margin: 0; }
 .ui .watch-desc:hover .edit-pencil, .ui .watch-desc .edit-pencil:focus-visible { opacity: 1; }
 
 .ui .watch-author-row { display: flex; align-items: center; flex-wrap: wrap; gap: 10px;
-  margin: 0 0 6px; }
+  margin: 0 0 10px; }
 .ui .watch-author-link { display: inline-flex; align-items: center; gap: 9px; color: var(--ink);
   text-decoration: none; min-width: 0; }
 .ui .watch-author-link[href]:hover .watch-author-name { color: var(--highlight); }
@@ -570,6 +574,7 @@ body { margin: 0; }
 .ui .profile-settings-header h2, .ui .public-user-header h1 { margin: 0; font-size: 23px; line-height: 1.2; }
 .ui .profile-settings-header p, .ui .public-user-header p { margin: 3px 0 0; color: var(--muted); }
 
+.ui .public-user-header { margin-bottom: 18px; } /* matches .card-grid row gap */
 .ui .public-user-header-body { display: grid; gap: 6px; flex: 1; min-width: 0; }
 .ui .public-user-title-row { display: flex; flex-wrap: wrap; align-items: start; justify-content: space-between; gap: 12px; }
 .ui .public-user-bio { margin-top: 10px; max-width: 52rem; color: var(--ink); line-height: 1.55; white-space: pre-line; }

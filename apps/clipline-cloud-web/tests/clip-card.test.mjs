@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { clipAuthor } from "../src/components/ClipCard.js";
+import { clipAuthor, clipAuthorUsername } from "../src/components/ClipCard.js";
 
 test("clipAuthor prefers a nested owner's display_name", () => {
   assert.equal(clipAuthor({ owner: { display_name: "Kai R.", username: "kairos" } }), "Kai R.");
@@ -21,4 +21,10 @@ test("clipAuthor falls back to the real /api/v1/public/clips fields (author_name
 
 test("clipAuthor returns null when nothing is present", () => {
   assert.equal(clipAuthor({}), null);
+});
+
+test("clipAuthorUsername picks the username used for the /u/ profile link", () => {
+  assert.equal(clipAuthorUsername({ author_name: "Arya", author_username: "arya" }), "arya");
+  assert.equal(clipAuthorUsername({ owner: { display_name: "Kai R.", username: "kairos" } }), "kairos");
+  assert.equal(clipAuthorUsername({ author_name: "Arya" }), null);
 });

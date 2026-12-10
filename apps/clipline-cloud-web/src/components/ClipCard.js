@@ -18,12 +18,19 @@ export function clipAuthor(clip) {
   );
 }
 
+export function clipAuthorUsername(clip) {
+  return clip.owner?.username || clip.owner_username || clip.author_username || null;
+}
+
 export function ClipCard({ clip, href, selectable = false, selected = false,
   onToggleSelect, showVisibility = false, showAuthor = false }) {
   const author = clipAuthor(clip);
+  const username = clipAuthorUsername(clip);
   const meta = [
     clip.game_name && html`<em>${clip.game_display_name || clip.game_name}</em>`,
-    showAuthor && author,
+    showAuthor && author && (username
+      ? html`<a class="card-author" href=${`/u/${encodeURIComponent(username)}`}>${author}</a>`
+      : author),
     clip.view_count != null && formatViews(clip.view_count),
     clip.uploaded_at && formatRelativeTime(clip.uploaded_at),
   ].filter(Boolean);

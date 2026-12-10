@@ -9,13 +9,10 @@ function safeDecodeURIComponent(value) {
 }
 
 function publicRouteQuery(params) {
-  const page = Number(params.get("page") || 1);
   return {
     sort: params.get("sort") || "uploaded_at_desc",
     game: params.get("game") || "",
     q: params.get("q") || "",
-    page: Number.isSafeInteger(page) ? Math.max(1, page) : 1,
-    ...(params.get("cursor") ? { cursor: params.get("cursor") } : {}),
   };
 }
 
