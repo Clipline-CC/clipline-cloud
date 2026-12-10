@@ -22,7 +22,7 @@ test("parseRoute maps every route", () => {
 test("parseRoute marks /search as the search surface", () => {
   assert.deepEqual(parseRoute("/search", "?q=ace"), {
     name: "publicLibrary",
-    query: { sort: "uploaded_at_desc", game: "", q: "ace", page: 1 },
+    query: { sort: "uploaded_at_desc", game: "", q: "ace" },
     surface: "search",
   });
   assert.equal(parseRoute("/", "").surface, "feed");
@@ -36,11 +36,4 @@ test("tabNavKeyForRoute highlights Search for /search while top nav stays on Fee
 
 test("tabNavKeyForRoute highlights Games for /games", () => {
   assert.equal(tabNavKeyForRoute(parseRoute("/games", "")), "games");
-});
-
-test("feed pages reject fractional, infinite, and unsafe page numbers", () => {
-  for (const value of ["1.5", "Infinity", "9007199254740992", "nope"]) {
-    assert.equal(parseRoute("/", `?page=${value}`).query.page, 1);
-  }
-  assert.equal(parseRoute("/", "?page=3").query.page, 3);
 });

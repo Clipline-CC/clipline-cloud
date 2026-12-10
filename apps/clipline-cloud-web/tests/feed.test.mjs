@@ -12,7 +12,7 @@ const { feedGameChips, feedPath, gameLabel, isGameCategoryId, publicFeedParams }
 
 test("feedPath omits every param on the default view", () => {
   assert.equal(feedPath({}), "/");
-  assert.equal(feedPath({ sort: "uploaded_at_desc", page: 1 }), "/");
+  assert.equal(feedPath({ sort: "uploaded_at_desc" }), "/");
 });
 
 test("feedPath omits the sort param when it is the default", () => {
@@ -35,37 +35,28 @@ test("feedPath routes a q filter to /search, carrying game along as a query para
   assert.equal(feedPath({ q: "ace", game: "VALORANT" }), "/search?q=ace&game=VALORANT");
 });
 
-test("feedPath includes page only when greater than 1", () => {
-  assert.equal(feedPath({ game: "VALORANT", page: 2 }), "/game/VALORANT?page=2");
-  assert.equal(feedPath({ page: 1 }), "/");
-});
-
-test("feedPath combines sort + page for the default (no game/q) view", () => {
-  assert.equal(feedPath({ sort: "views_desc", page: 3 }), "/search?sort=views_desc&page=3");
-});
-
 test("feedPath trims whitespace-only game/q filters", () => {
   assert.equal(feedPath({ game: "  ", q: "  " }), "/");
 });
 
 test("publicFeedParams requests the legacy 60-clip page size by default", () => {
-  const params = publicFeedParams({ sort: "uploaded_at_desc", game: "", q: "", page: 1 });
+  const params = publicFeedParams({ sort: "uploaded_at_desc", game: "", q: "" });
   assert.equal(params.get("page_size"), "60");
   assert.equal(params.has("sort"), false);
-  assert.equal(params.has("page"), false);
+  assert.equal(params.has("cursor"), false);
 });
 
 test("publicFeedParams keeps filters while preserving the fixed page size", () => {
-  const params = publicFeedParams({ sort: "title_asc", game: "01K0ABCDEF1234567890GHJKMN", q: "ace", page: 2 });
+  const params = publicFeedParams({ sort: "title_asc", game: "01K0ABCDEF1234567890GHJKMN", q: "ace", cursor: "c2" });
   assert.equal(params.get("page_size"), "60");
   assert.equal(params.get("sort"), "title_asc");
   assert.equal(params.get("game_category_id"), "01K0ABCDEF1234567890GHJKMN");
   assert.equal(params.get("q"), "ace");
-  assert.equal(params.get("page"), "2");
+  assert.equal(params.get("cursor"), "c2");
 });
 
 test("publicFeedParams preserves legacy raw game-name filters", () => {
-  const params = publicFeedParams({ sort: "uploaded_at_desc", game: "VALORANT", q: "", page: 1 });
+  const params = publicFeedParams({ sort: "uploaded_at_desc", game: "VALORANT", q: "" });
   assert.equal(params.get("game"), "VALORANT");
   assert.equal(params.has("game_category_id"), false);
 });

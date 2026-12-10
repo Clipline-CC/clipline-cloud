@@ -136,3 +136,19 @@ test("api accepts an empty successful response body", async () => {
 
   assert.equal(await api("/empty"), null);
 });
+
+test("apiWriteCount counts writes but not reads", async () => {
+  const { api, apiWriteCount } = await import("../src/lib/api.js");
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response("{}", { headers: { "content-type": "application/json" } });
+  try {
+    const start = apiWriteCount();
+    await api("/api/v1/public/clips");
+    assert.equal(apiWriteCount(), start);
+    await api("/api/v1/clips/x/visibility", { method: "POST", body: { visibility: "private" } });
+    await api("/api/v1/clips/x", { method: "DELETE" });
+    assert.equal(apiWriteCount(), start + 2);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});

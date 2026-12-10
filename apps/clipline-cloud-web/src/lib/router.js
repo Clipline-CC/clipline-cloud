@@ -2,7 +2,13 @@ import { useEffect, useState } from "preact/hooks";
 import { parseRoute } from "./routes.js";
 
 const listeners = new Set();
+let lastNavigation = "push";
+// True when the current route was reached with the browser's Back/Forward.
+export function cameFromHistory() {
+  return lastNavigation === "pop";
+}
 export function navigate(path) {
+  lastNavigation = "push";
   window.history.pushState({}, "", path);
   emit();
 }
@@ -12,7 +18,10 @@ function emit() {
   listeners.forEach((l) => l(route));
 }
 if (typeof window !== "undefined") {
-  window.addEventListener("popstate", emit);
+  window.addEventListener("popstate", () => {
+    lastNavigation = "pop";
+    emit();
+  });
 }
 
 export function useRoute() {
