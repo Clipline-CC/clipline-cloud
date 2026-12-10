@@ -48,8 +48,10 @@ test("libraryParams passes through the simple string filter keys", () => {
 
 test("libraryParams appends local day boundaries to from/to dates", () => {
   const params = libraryParams({ ...DEFAULT_LIBRARY_QUERY, from: "2026-01-01", to: "2026-01-31" });
-  assert.equal(params.get("from"), "2026-01-01T00:00:00.000Z");
-  assert.equal(params.get("to"), "2026-01-31T23:59:59.999Z");
+  // Boundaries are the viewer's local midnight, so the expected UTC instant
+  // depends on the machine's timezone.
+  assert.equal(params.get("from"), new Date(2026, 0, 1).toISOString());
+  assert.equal(params.get("to"), new Date(2026, 0, 31, 23, 59, 59, 999).toISOString());
 });
 
 test("libraryParams converts duration seconds to milliseconds", () => {
