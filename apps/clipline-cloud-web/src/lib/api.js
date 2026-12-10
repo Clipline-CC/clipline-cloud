@@ -27,8 +27,14 @@ async function readResponseBody(response, contentType) {
   }
 }
 
+// Bumped by every write so cached views (the feed's Back snapshot) can tell
+// that something they show may have changed since they were saved.
+let writeCount = 0;
+export function apiWriteCount() { return writeCount; }
+
 export async function api(path, options = {}) {
   const method = (options.method || "GET").toUpperCase();
+  if (!["GET", "HEAD", "OPTIONS"].includes(method)) writeCount += 1;
   const headers = new Headers(options.headers || {});
   headers.set("Accept", "application/json");
   let body = options.body;

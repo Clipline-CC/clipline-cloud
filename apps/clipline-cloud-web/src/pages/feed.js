@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { html } from "../lib/html.js";
-import { api } from "../lib/api.js";
+import { api, apiWriteCount } from "../lib/api.js";
 import { cameFromHistory, navigate } from "../lib/router.js";
 import { useApiResource } from "../lib/use-api-resource.js";
 import { formatDuration, formatViews } from "../lib/format.js";
@@ -63,7 +63,8 @@ export function feedGameChips(games, activeGame, max = MAX_GAME_CHIPS) {
 
 // Outlives FeedPage so Back from a clip or profile restores the loaded batches
 // and scroll position. ponytail: only the last-viewed feed is kept.
-let feedSnapshot = null; // { key, firstPage, clips, next, scrollY }
+// Any write since the snapshot (e.g. a clip made private or deleted) discards it.
+let feedSnapshot = null; // { key, firstPage, clips, next, scrollY, writes }
 
 // Infinite scroll: the first page comes from useApiResource; later pages are
 // appended as the sentinel below the grid nears the viewport. Everything resets
@@ -119,7 +120,8 @@ export function FeedPage({ route }) {
   };
   const feedResource = `/api/v1/public/clips?${publicFeedParams(query)}`;
   const [restore] = useState(() =>
-    cameFromHistory() && feedSnapshot?.key === feedResource ? feedSnapshot : null);
+    cameFromHistory() && feedSnapshot?.key === feedResource && feedSnapshot.writes === apiWriteCount()
+      ? feedSnapshot : null);
   const restoring = restore?.key === feedResource ? restore : null;
   const { data, error } = useApiResource(feedResource, 0, restoring?.firstPage || null);
   const more = useMoreClips(feedResource, query, data, restoring);
@@ -130,7 +132,8 @@ export function FeedPage({ route }) {
   useEffect(() => {
     if (!data) return;
     const scrollY = feedSnapshot?.key === feedResource ? feedSnapshot.scrollY : 0;
-    feedSnapshot = { key: feedResource, firstPage: data, clips: more.clips, next: more.next, scrollY };
+    feedSnapshot = { key: feedResource, firstPage: data, clips: more.clips, next: more.next, scrollY,
+      writes: apiWriteCount() };
   }, [feedResource, data, more.clips, more.next]);
   useEffect(() => {
     const onScroll = () => {
