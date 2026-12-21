@@ -5,7 +5,7 @@ use std::{
 };
 
 use axum::{
-    body::{Body, Bytes},
+    body::Body,
     extract::{Extension, Path, Query, State},
     http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
@@ -33,7 +33,7 @@ use crate::{
 
 const COPY_NOTICE: &str =
     "Public clips are not DRM-protected. Anyone who can view this clip can copy the media.";
-const PLACEHOLDER_ETAG: &str = "clipline-placeholder-v1";
+const SHARE_FALLBACK: &[u8] = include_bytes!("share-fallback.jpg");
 const PLACEHOLDER_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360" role="img" aria-label="Clip preview placeholder"><rect width="640" height="360" fill="#161a1d"/><rect x="268" y="128" width="104" height="104" rx="8" fill="#2f3940"/><path d="M307 153v54l45-27z" fill="#d9e2e7"/><text x="320" y="276" fill="#a9b6bd" font-family="Arial, sans-serif" font-size="22" text-anchor="middle">Preview processing</text></svg>"##;
 const DEFAULT_PUBLIC_PAGE: i64 = 1;
 const DEFAULT_PUBLIC_PAGE_SIZE: i64 = 48;
@@ -90,7 +90,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/api/v1/public/clips/{share_id}/media",
-            get(get_public_media),
+            get(get_public_media).head(head_public_media),
         )
         .route(
             "/api/v1/public/clips/{share_id}/thumbnail",
@@ -717,9 +717,7 @@ async fn get_owned_poster(
 ) -> Result<Response, ApiError> {
     let auth = auth::require_auth(&state, &headers).await?;
     let clip = ensure_owned_ready_clip(&state, &auth.user.id, &id).await?;
-    // poster_key is assigned at upload creation but the poster object is only
-    // written by a post-ready job, so fall back per object (not per key) to the
-    // thumbnail when the poster is still pending, failed, or predates posters.
+    // Keys are assigned before generation, so fall back per object, not per key.
     serve_clip_image_or_placeholder(
         &state,
         &headers,
@@ -1017,6 +1015,33 @@ fn public_clip_summary_response(
     })
 }
 
+// A presigned GET cannot authorize HEAD. Answer probes from object metadata
+// without redirecting or opening a video stream, even in proxy mode.
+async fn head_public_media(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(share_id): Path<String>,
+) -> Result<Response, ApiError> {
+    let clip = load_public_clip(&state, &share_id).await?;
+    let metadata = state
+        .storage
+        .head_object(&clip_source_key(&clip)?)
+        .await
+        .map_err(storage_error)?;
+    if etag_matches(&headers, metadata.etag.as_deref()) {
+        return Ok(not_modified_response(&metadata, CacheScope::Public));
+    }
+    let mut response = Response::new(Body::empty());
+    insert_media_headers(
+        response.headers_mut(),
+        &metadata,
+        None,
+        Some(metadata.size_bytes),
+        CacheScope::Public,
+    );
+    Ok(response)
+}
+
 async fn get_public_media(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1165,7 +1190,19 @@ async fn serve_clip_image_or_placeholder(
             return Ok(response);
         }
     }
-    Ok(placeholder_response(headers))
+    // Public embeds advertise JPEG even if the worker couldn't decode a frame.
+    let (content_type, bytes) = match scope {
+        CacheScope::Public => ("image/jpeg", SHARE_FALLBACK),
+        CacheScope::Owner => ("image/svg+xml; charset=utf-8", PLACEHOLDER_SVG.as_bytes()),
+    };
+    Ok((
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        bytes,
+    )
+        .into_response())
 }
 
 async fn try_serve_clip_image(
@@ -1325,51 +1362,6 @@ fn media_cache_control(scope: CacheScope) -> &'static str {
     match scope {
         CacheScope::Owner => "private, no-cache",
         CacheScope::Public => "public, no-cache",
-    }
-}
-
-fn placeholder_response(headers: &HeaderMap) -> Response {
-    let metadata = ObjectMetadata {
-        size_bytes: PLACEHOLDER_SVG.len() as u64,
-        content_type: "image/svg+xml; charset=utf-8".to_string(),
-        etag: Some(PLACEHOLDER_ETAG.to_string()),
-        last_modified: None,
-        checksum_sha256: None,
-    };
-    if etag_matches(headers, metadata.etag.as_deref()) {
-        let mut response = StatusCode::NOT_MODIFIED.into_response();
-        insert_placeholder_headers(response.headers_mut(), &metadata, None);
-        return response;
-    }
-
-    let bytes = Bytes::from_static(PLACEHOLDER_SVG.as_bytes());
-    let mut response = Response::builder()
-        .status(StatusCode::OK)
-        .body(Body::from(bytes))
-        .expect("placeholder response should be valid");
-    insert_placeholder_headers(
-        response.headers_mut(),
-        &metadata,
-        Some(PLACEHOLDER_SVG.len() as u64),
-    );
-    response
-}
-
-fn insert_placeholder_headers(
-    headers: &mut HeaderMap,
-    metadata: &ObjectMetadata,
-    content_length: Option<u64>,
-) {
-    insert_header_str(headers, header::CONTENT_TYPE, &metadata.content_type);
-    headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=300"),
-    );
-    if let Some(etag) = metadata.etag.as_deref().and_then(quoted_etag) {
-        insert_header_str(headers, header::ETAG, etag);
-    }
-    if let Some(content_length) = content_length {
-        insert_header_str(headers, header::CONTENT_LENGTH, content_length.to_string());
     }
 }
 
@@ -2117,6 +2109,94 @@ mod tests {
 
         headers.insert(header::IF_NONE_MATCH, HeaderValue::from_static("\"other\""));
         assert!(!etag_matches(&headers, Some("abc123")));
+    }
+
+    #[tokio::test]
+    async fn public_embed_probes_return_jpeg_and_video_metadata_without_redirects() {
+        use axum::http::Request;
+        use clipline_cloud_db::{NewClip, NewUser};
+        use clipline_cloud_storage::MediaObjectKeys;
+        use tower::ServiceExt;
+
+        let (_dir, mut state) = crate::tests::test_state().await;
+        std::sync::Arc::make_mut(&mut state.config).public_media_mode = PublicMediaMode::Presigned;
+        let owner = state
+            .repositories
+            .users
+            .create(&NewUser::new("creator", "hash", "user"))
+            .await
+            .unwrap();
+        let keys = MediaObjectKeys::generate().unwrap();
+        let mut clip = NewClip::new(&owner.id, "clip", "local");
+        clip.status = "ready".into();
+        clip.visibility = "unlisted".into();
+        clip.public_share_id = Some("share".into());
+        clip.storage_key = Some(keys.source.as_str().into());
+        clip.poster_key = Some(keys.poster.as_str().into());
+        clip.thumbnail_key = Some(keys.thumbnail.as_str().into());
+        let clip = state.repositories.clips.create(&clip).await.unwrap();
+        state
+            .storage
+            .put_object(
+                &keys.source,
+                bytes::Bytes::from_static(b"video"),
+                PutObjectMetadata::new("video/mp4"),
+            )
+            .await
+            .unwrap();
+        let app = routes().with_state(state.clone());
+        let poster = Request::get("/api/v1/public/clips/share/poster")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(poster).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "image/jpeg");
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let image = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        assert!(image.starts_with(b"\xff\xd8\xff") && image.ends_with(b"\xff\xd9"));
+
+        let head = || Request::head("/api/v1/public/clips/share/media");
+        let response = app
+            .clone()
+            .oneshot(
+                head()
+                    .header(header::RANGE, "bytes=0-1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!response.headers().contains_key(header::LOCATION));
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "video/mp4");
+        assert_eq!(response.headers()[header::CONTENT_LENGTH], "5");
+        assert_eq!(response.headers()[header::ACCEPT_RANGES], "bytes");
+        let etag = response.headers()[header::ETAG].clone();
+        assert!(axum::body::to_bytes(response.into_body(), 0)
+            .await
+            .unwrap()
+            .is_empty());
+        let conditional = head()
+            .header(header::IF_NONE_MATCH, etag)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(conditional).await.unwrap().status(),
+            StatusCode::NOT_MODIFIED
+        );
+        state
+            .repositories
+            .clips
+            .soft_delete(&clip.id)
+            .await
+            .unwrap();
+        let revoked = app
+            .oneshot(head().body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(revoked.status(), StatusCode::NOT_FOUND);
     }
 
     #[test]
