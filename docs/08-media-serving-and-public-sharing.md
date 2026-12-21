@@ -44,14 +44,19 @@ GET /api/v1/clips/{id}/poster
 # Public (no auth, by share ID)
 GET /api/v1/public/clips/{share_id}
 GET /api/v1/public/clips/{share_id}/media
+HEAD /api/v1/public/clips/{share_id}/media
 GET /api/v1/public/clips/{share_id}/thumbnail
+GET /api/v1/public/clips/{share_id}/poster
 
 # Public game discovery
 GET /api/v1/public/games
 GET /api/v1/public/game-categories/{category_id}/artwork
 ```
 
-> Thumbnails/posters are generated in Phase 2 (doc 12); in Phase 1 these endpoints return placeholders.
+Clipline generates a poster before a new clip becomes shareable, without waiting for video
+optimization. If generation fails, the clip remains playable. Public previews use the thumbnail
+or a non-cacheable Clipline JPEG until the poster is available. Video `HEAD` requests return
+metadata directly, even when `GET` redirects to a signed storage URL.
 
 ### Public sharing (§15)
 

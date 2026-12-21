@@ -624,13 +624,32 @@ impl JobRunner {
             }
         }
 
+        // A share can be unfurled as soon as mark_ready commits. When optimizing,
+        // extract just the poster from the source the encoder can reuse. Otherwise
+        // finish the normal combined probe/thumbnail/poster pass here.
+        let optimizing = self.config.video_optimization.enabled;
+        let preview = if optimizing {
+            self.write_poster(&clip).await
+        } else {
+            self.write_artifacts(&clip).await
+        };
+        if let Err(error) = &preview {
+            // A failed preview must not turn a validated upload into a dead job
+            // (which deletes its source). The background refresh will retry it.
+            warn!(event = "jobs.initial_preview_failed", clip_id = %clip.id, error = %error);
+        }
+
         if !self.repositories.clips.mark_ready(&clip.id).await? {
             return Err(JobRunnerError::Validation(
                 "clip could not transition to ready".to_string(),
             ));
         }
 
-        self.enqueue_media_processing_jobs(&clip.id).await?;
+        if optimizing {
+            enqueue_optimize_video(&self.repositories, &clip.id).await?;
+        } else if preview.is_err() {
+            self.enqueue_media_refresh_jobs(&clip.id).await?;
+        }
 
         Ok(())
     }
@@ -644,15 +663,6 @@ impl JobRunner {
             .await?;
         if let Err(error) = self.delete_clip_objects(clip).await {
             warn!(event = "jobs.rejected_upload_cleanup_failed", clip_id = %clip.id, error = %error);
-        }
-        Ok(())
-    }
-
-    async fn enqueue_media_processing_jobs(&self, clip_id: &str) -> Result<(), JobRunnerError> {
-        if self.config.video_optimization.enabled {
-            enqueue_optimize_video(&self.repositories, clip_id).await?;
-        } else {
-            self.enqueue_media_refresh_jobs(clip_id).await?;
         }
         Ok(())
     }
@@ -681,7 +691,11 @@ impl JobRunner {
         let Some(clip) = self.load_ready_clip(job, REFRESH_ARTIFACTS_KIND).await? else {
             return Ok(());
         };
-        let source_key = clip_source_key(&clip)?;
+        self.write_artifacts(&clip).await
+    }
+
+    async fn write_artifacts(&self, clip: &Clip) -> Result<(), JobRunnerError> {
+        let source_key = clip_source_key(clip)?;
         let keys = media_keys_for_clip(&source_key)?;
         let thumbnail = clip
             .thumbnail_key
@@ -717,7 +731,7 @@ impl JobRunner {
             return Ok(());
         }
         let metadata = processing_result?;
-        self.update_probe_metadata(&clip, metadata).await?;
+        self.update_probe_metadata(clip, metadata).await?;
         self.repositories
             .clips
             .set_media_artifact_keys(&clip.id, Some(poster.as_str()), Some(thumbnail.as_str()))
@@ -1100,7 +1114,11 @@ impl JobRunner {
         let Some(clip) = self.load_ready_clip(job, POSTER_KIND).await? else {
             return Ok(());
         };
-        let source_key = clip_source_key(&clip)?;
+        self.write_poster(&clip).await
+    }
+
+    async fn write_poster(&self, clip: &Clip) -> Result<(), JobRunnerError> {
+        let source_key = clip_source_key(clip)?;
         let target_key = match clip
             .poster_key
             .as_deref()
@@ -2077,7 +2095,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn validate_object_marks_processing_clip_ready() {
+    async fn failed_preview_keeps_validated_source_ready_and_schedules_refresh() {
         let (temp_dir, repositories) = sqlite_repositories().await;
         let storage = Arc::new(LocalStorage::new(temp_dir.path().join("storage")));
         storage.probe().await.expect("probe");
@@ -2149,63 +2167,61 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn validate_object_enqueues_optimize_video_when_enabled() {
+    async fn first_share_has_a_jpeg_before_any_background_optimization() {
         let (temp_dir, repositories) = sqlite_repositories().await;
         let storage = Arc::new(LocalStorage::new(temp_dir.path().join("storage")));
-        storage.probe().await.expect("probe");
         let user = repositories
             .users
-            .create(&NewUser::new("admin", "hash", "admin"))
+            .create(&NewUser::new("uploader", "hash", "user"))
             .await
-            .expect("user");
-        let keys = MediaObjectKeys::generate().expect("keys");
-        let bytes = bytes::Bytes::from_static(b"ready-object");
-        storage
-            .put_object(
-                &keys.source,
-                bytes.clone(),
-                PutObjectMetadata::new("video/mp4"),
-            )
-            .await
-            .expect("put object");
-        let mut clip = NewClip::new(&user.id, "ready clip", "local");
-        clip.status = "processing".to_string();
-        clip.file_size_bytes = Some(bytes.len() as i64);
-        clip.storage_key = Some(keys.source.as_str().to_string());
-        let clip = repositories.clips.create(&clip).await.expect("clip");
-        enqueue_validate_object(&repositories, &clip.id)
-            .await
-            .expect("enqueue");
-
-        let runner = JobRunner::new(
-            repositories.clone(),
-            storage,
-            JobRunnerConfig {
-                runner_id: "test-runner".to_string(),
-                poll_interval: Duration::from_millis(10),
-                concurrency: 4,
-                lock_timeout: Duration::from_secs(60),
-                retry_base_delay: Duration::from_millis(1),
-                retry_max_delay: Duration::from_millis(10),
-                media_processing: crate::media_processing::MediaProcessingConfig::default(),
-                video_optimization: VideoOptimizationConfig {
-                    enabled: true,
-                    ..VideoOptimizationConfig::default()
+            .unwrap();
+        let source = temp_dir.path().join("source.mp4");
+        write_test_mp4(&source, true).await;
+        for (visibility, enabled) in [("unlisted", false), ("public", true)] {
+            let keys = MediaObjectKeys::generate().unwrap();
+            storage
+                .put_file(&keys.source, &source, PutObjectMetadata::new("video/mp4"))
+                .await
+                .unwrap();
+            let mut clip = NewClip::new(&user.id, "first share", "local");
+            clip.status = "processing".into();
+            clip.visibility = visibility.into();
+            clip.public_share_id = Some(visibility.into());
+            clip.file_size_bytes = Some(fs::metadata(&source).await.unwrap().len() as i64);
+            clip.storage_key = Some(keys.source.as_str().into());
+            clip.poster_key = Some(keys.poster.as_str().into());
+            let clip = repositories.clips.create(&clip).await.unwrap();
+            enqueue_validate_object(&repositories, &clip.id)
+                .await
+                .unwrap();
+            let runner = optimization_runner(
+                &repositories,
+                storage.clone(),
+                VideoOptimizationConfig {
+                    enabled,
+                    ..Default::default()
                 },
-            },
-        );
-        assert!(runner.run_once().await.expect("run once"));
-
-        let mut queued_kinds = repositories
-            .jobs
-            .list_due(now_utc() + chrono::Duration::seconds(1), 10)
-            .await
-            .expect("due jobs")
-            .into_iter()
-            .map(|job| job.kind)
-            .collect::<Vec<_>>();
-        queued_kinds.sort();
-        assert_eq!(queued_kinds, vec![OPTIMIZE_VIDEO_KIND.to_string()]);
+            );
+            assert!(runner.run_once().await.unwrap());
+            let shared = repositories
+                .clips
+                .get_by_public_share_id(visibility)
+                .await
+                .unwrap()
+                .expect("shareable after validation");
+            let poster = ObjectKey::parse(shared.poster_key.unwrap()).unwrap();
+            let jpeg = storage.get_object(&poster, None).await.unwrap();
+            assert!(jpeg.bytes.starts_with(b"\xff\xd8\xff"));
+            assert_eq!(jpeg.metadata.content_type, "image/jpeg");
+            let pending = repositories.jobs.list_due(now_utc(), 10).await.unwrap();
+            if enabled {
+                assert_eq!(pending.len(), 1);
+                assert_eq!(pending[0].kind, OPTIMIZE_VIDEO_KIND);
+            } else {
+                assert!(pending.is_empty());
+                assert!(storage.object_exists(&keys.thumbnail).await.unwrap());
+            }
+        }
     }
 
     #[tokio::test]
