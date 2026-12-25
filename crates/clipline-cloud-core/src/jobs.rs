@@ -265,31 +265,38 @@ impl JobRunner {
             if *shutdown.borrow() {
                 break;
             }
-            while tasks.len() < self.config.concurrency.max(1) {
-                let mut runner = self.clone();
-                runner.config.runner_id = format!(
+            // One dispatcher polls for all slots, so idle load does not grow with
+            // concurrency. A claimed job looks for the next one immediately.
+            let has_capacity = tasks.len() < self.config.concurrency.max(1);
+            if has_capacity {
+                let runner_id = format!(
                     "{}-{}",
                     self.config.runner_id,
                     clipline_cloud_db::new_ulid()
                 );
-                let stop = shutdown.clone();
-                tasks.spawn(async move {
-                    if *stop.borrow() {
-                        return;
+                match self.claim_job(&runner_id).await {
+                    Ok(Some(job)) => {
+                        let mut runner = self.clone();
+                        runner.config.runner_id = runner_id;
+                        tasks.spawn(async move {
+                            if let Err(error) = runner.run_claimed_job(job).await {
+                                error!(event = "jobs.runner_error", error = %error);
+                            }
+                        });
+                        continue;
                     }
-                    match runner.run_once().await {
-                        Ok(true) => {}
-                        Ok(false) => sleep(runner.config.poll_interval).await,
-                        Err(error) => {
-                            error!(event = "jobs.runner_error", error = %error);
-                            sleep(runner.config.poll_interval).await;
-                        }
-                    }
-                });
+                    Ok(None) => {}
+                    Err(error) => error!(event = "jobs.runner_error", error = %error),
+                }
             }
             tokio::select! {
                 _ = shutdown.changed() => {},
-                _ = tasks.join_next() => {},
+                Some(result) = tasks.join_next() => {
+                    if let Err(error) = result {
+                        error!(event = "jobs.task_failed", error = %error);
+                    }
+                },
+                _ = sleep(self.config.poll_interval), if has_capacity => {},
             }
         }
         while let Some(result) = tasks.join_next().await {
@@ -302,19 +309,22 @@ impl JobRunner {
     }
 
     pub async fn run_once(&self) -> Result<bool, JobRunnerError> {
-        let now = now_utc();
-        let stale_before = now - chrono_duration(self.config.lock_timeout);
-        let Some(job) = self
-            .repositories
-            .jobs
-            .claim_next(&self.config.runner_id, now, stale_before)
-            .await?
-        else {
+        let Some(job) = self.claim_job(&self.config.runner_id).await? else {
             return Ok(false);
         };
 
         self.run_claimed_job(job).await?;
         Ok(true)
+    }
+
+    async fn claim_job(&self, runner_id: &str) -> Result<Option<Job>, JobRunnerError> {
+        let now = now_utc();
+        let stale_before = now - chrono_duration(self.config.lock_timeout);
+        Ok(self
+            .repositories
+            .jobs
+            .claim_next(runner_id, now, stale_before)
+            .await?)
     }
 
     async fn run_claimed_job(&self, job: Job) -> Result<(), JobRunnerError> {
@@ -613,8 +623,21 @@ impl JobRunner {
 
         if clip.storage_backend == "s3" {
             if let Some(expected_checksum) = clip.checksum_sha256.as_deref() {
-                let actual_checksum = sha256_object_hex(&self.storage, &key).await?;
+                let actual_checksum = match self
+                    .media_processor
+                    .source_checksum(&self.storage, &key)
+                    .await
+                {
+                    Ok(checksum) => checksum,
+                    // Exhausted scratch space must not fail validation: a dead
+                    // validation job deletes the uploaded source.
+                    Err(error) => {
+                        warn!(event = "jobs.source_staging_failed", clip_id = %clip.id, error = %error);
+                        sha256_object_hex(&self.storage, &key).await?
+                    }
+                };
                 if actual_checksum != expected_checksum {
+                    self.media_processor.evict_source(&key).await;
                     self.reject_uploaded_object(&clip, "uploaded object SHA-256 mismatch")
                         .await?;
                     return Err(JobRunnerError::Validation(
@@ -940,6 +963,13 @@ impl JobRunner {
                     outcome,
                 )
                 .await?;
+            if let Err(error) = self
+                .media_processor
+                .adopt_activated_source(source_key, &stored_source, candidate)
+                .await
+            {
+                warn!(event = "jobs.optimize_video.adopt_failed", clip_id = %clip.id, error = %error);
+            }
             if let Err(error) = delete_if_present(&self.storage, &candidate_key).await {
                 warn!(
                     event = "jobs.optimize_video.candidate_cleanup_failed_after_activation",
@@ -1030,7 +1060,10 @@ impl JobRunner {
         source_key: &ObjectKey,
         source_size_bytes: u64,
     ) -> Result<(), JobRunnerError> {
-        let checksum = sha256_object_hex(&self.storage, source_key).await?;
+        let checksum = self
+            .media_processor
+            .source_checksum(&self.storage, source_key)
+            .await?;
         let metadata = self
             .media_processor
             .probe_metadata(&self.storage, source_key)

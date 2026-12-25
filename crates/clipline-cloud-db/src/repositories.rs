@@ -2951,6 +2951,21 @@ impl JobRepository {
         now: chrono::DateTime<chrono::Utc>,
         stale_before: chrono::DateTime<chrono::Utc>,
     ) -> DbResult<Option<Job>> {
+        // Idle polls stop at this indexed read instead of taking the SQLite writer
+        // lock or a PostgreSQL transaction and advisory lock.
+        if db_fetch_optional!(
+            &self.database,
+            (i64,),
+            "SELECT CAST(1 AS BIGINT) FROM jobs
+             WHERE (status = 'pending' AND next_run_at <= ?)
+                OR (status = 'running' AND locked_at < ?)
+             LIMIT 1",
+            [now, stale_before]
+        )?
+        .is_none()
+        {
+            return Ok(None);
+        }
         match &self.database {
             Database::Sqlite(_) => Ok(db_fetch_optional!(
                 &self.database,

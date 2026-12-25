@@ -225,8 +225,19 @@ fn game_icon_url(
     })
 }
 
+/// Pins glibc's mmap threshold. By default glibc raises it after the first large
+/// free, so each 19 MiB Argon2 buffer then lives in, and stays with, the arena of
+/// whichever thread hashed a password. A fixed threshold returns them to the OS.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn release_large_allocations_on_free() {
+    // SAFETY: mallopt only updates allocator parameters and takes no pointers.
+    unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, MIB as libc::c_int) };
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    release_large_allocations_on_free();
     match operator::parse_invocation(std::env::args().skip(1))? {
         operator::Invocation::Server => {}
         operator::Invocation::Help => {

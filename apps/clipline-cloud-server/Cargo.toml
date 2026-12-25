@@ -22,6 +22,7 @@ cookie.workspace = true
 hmac.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true
+libc.workspace = true
 tempfile.workspace = true
 lettre.workspace = true
 rand.workspace = true

@@ -8,7 +8,9 @@ use std::{
 };
 
 use bytes::Bytes;
-use clipline_cloud_storage::{MediaObjectKeys, ObjectKey, PutObjectMetadata, SharedStorageBackend};
+use clipline_cloud_storage::{
+    MediaObjectKeys, ObjectKey, ObjectMetadata, PutObjectMetadata, SharedStorageBackend,
+};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -133,7 +135,18 @@ type SourceCache = Arc<tokio::sync::Mutex<VecDeque<CachedSource>>>;
 struct CachedSource {
     key: String,
     version: String,
+    checksum_sha256: String,
     directory: Arc<ScratchDir>,
+}
+
+fn source_version(metadata: &ObjectMetadata) -> String {
+    format!(
+        "{}:{}:{:?}:{:?}",
+        metadata.size_bytes,
+        metadata.etag.as_deref().unwrap_or(""),
+        metadata.last_modified,
+        metadata.checksum_sha256
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -160,56 +173,99 @@ impl MediaProcessor {
         }
     }
 
+    /// Links the staged source into `input` and returns its SHA-256.
     async fn materialize_source(
         &self,
         storage: &SharedStorageBackend,
         key: &ObjectKey,
         input: &Path,
+    ) -> Result<String, MediaProcessingError> {
+        let (directory, checksum) = self.staged_source(storage, key).await?;
+        fs::hard_link(directory.path().join("source.mp4"), input).await?;
+        Ok(checksum)
+    }
+
+    /// Hashes the stored source while staging it, so later stages of the same clip
+    /// reuse the download.
+    pub async fn source_checksum(
+        &self,
+        storage: &SharedStorageBackend,
+        key: &ObjectKey,
+    ) -> Result<String, MediaProcessingError> {
+        Ok(self.staged_source(storage, key).await?.1)
+    }
+
+    /// Releases the scratch space held for a source no later stage will read.
+    pub async fn evict_source(&self, key: &ObjectKey) {
+        self.source_cache
+            .lock()
+            .await
+            .retain(|entry| entry.key != key.as_str());
+    }
+
+    /// Keeps a candidate that was just activated as `key` staged, so refreshing its
+    /// artifacts does not download the bytes this worker uploaded.
+    pub async fn adopt_activated_source(
+        &self,
+        key: &ObjectKey,
+        stored: &ObjectMetadata,
+        candidate: OptimizedVideoCandidate,
     ) -> Result<(), MediaProcessingError> {
+        let staged = candidate._scratch.path().join("source.mp4");
+        fs::rename(&candidate.output_path, staged).await?;
+        self.cache_source(CachedSource {
+            key: key.as_str().into(),
+            version: source_version(stored),
+            checksum_sha256: candidate.checksum_sha256,
+            directory: Arc::new(candidate._scratch),
+        })
+        .await;
+        Ok(())
+    }
+
+    async fn cache_source(&self, source: CachedSource) {
+        let mut cache = self.source_cache.lock().await;
+        cache.retain(|entry| entry.key != source.key);
+        // Keep at most two immutable source downloads. Each attempt and each
+        // derivative gets a hard link, so retries do not recopy multi-GiB media.
+        while cache.len() >= 2 {
+            cache.pop_front();
+        }
+        cache.push_back(source);
+    }
+
+    async fn staged_source(
+        &self,
+        storage: &SharedStorageBackend,
+        key: &ObjectKey,
+    ) -> Result<(Arc<ScratchDir>, String), MediaProcessingError> {
         let metadata = storage.head_object(key).await?;
-        let version = format!(
-            "{}:{}:{:?}:{:?}",
-            metadata.size_bytes,
-            metadata.etag.as_deref().unwrap_or(""),
-            metadata.last_modified,
-            metadata.checksum_sha256
-        );
-        let cached_directory = {
+        let version = source_version(&metadata);
+        {
             let mut cache = self.source_cache.lock().await;
             if let Some(index) = cache
                 .iter()
                 .position(|entry| entry.key == key.as_str() && entry.version == version)
             {
                 let entry = cache.remove(index).expect("cache index");
-                let directory = entry.directory.clone();
+                let staged = (entry.directory.clone(), entry.checksum_sha256.clone());
                 cache.push_back(entry);
-                Some(directory)
-            } else {
-                None
+                return Ok(staged);
             }
-        };
-        if let Some(directory) = cached_directory {
-            fs::hard_link(directory.path().join("source.mp4"), input).await?;
-            return Ok(());
         }
         // Network downloads run outside the cache lock so another owner's
         // short clip can progress while a large source is being downloaded.
         let scratch = Arc::new(ScratchDir::create().await?);
         let cached = scratch.path().join("source.mp4");
-        write_source_object(storage, key, &cached).await?;
-        fs::hard_link(&cached, input).await?;
-        let mut cache = self.source_cache.lock().await;
-        // Keep at most two immutable source downloads. Each attempt and each
-        // derivative gets a hard link, so retries do not recopy multi-GiB media.
-        while cache.len() >= 2 {
-            cache.pop_front();
-        }
-        cache.push_back(CachedSource {
+        let checksum = stage_source_object(storage, key, metadata, &cached).await?;
+        self.cache_source(CachedSource {
             key: key.as_str().into(),
             version,
-            directory: scratch,
-        });
-        Ok(())
+            checksum_sha256: checksum.clone(),
+            directory: scratch.clone(),
+        })
+        .await;
+        Ok((scratch, checksum))
     }
 
     pub async fn probe_metadata(
@@ -226,8 +282,30 @@ impl MediaProcessor {
         self.probe_file(&input_path).await
     }
 
-    /// One job owns the staged source and its lifetime; retries stage current bytes again.
+    /// Artifacts are the last stage to read a source, so its staged copy is released
+    /// whatever the outcome; retries stage current bytes again.
     pub async fn refresh_artifacts(
+        &self,
+        storage: &SharedStorageBackend,
+        source_key: &ObjectKey,
+        thumbnail_key: &ObjectKey,
+        poster_key: &ObjectKey,
+        expected_checksum: Option<&str>,
+    ) -> Result<ValidatedMediaMetadata, MediaProcessingError> {
+        let result = self
+            .generate_artifacts(
+                storage,
+                source_key,
+                thumbnail_key,
+                poster_key,
+                expected_checksum,
+            )
+            .await;
+        self.evict_source(source_key).await;
+        result
+    }
+
+    async fn generate_artifacts(
         &self,
         storage: &SharedStorageBackend,
         source_key: &ObjectKey,
@@ -237,7 +315,9 @@ impl MediaProcessor {
     ) -> Result<ValidatedMediaMetadata, MediaProcessingError> {
         let scratch = ScratchDir::create().await?;
         let input_path = scratch.path().join("source.mp4");
-        let checksum = stage_source_object(storage, source_key, &input_path).await?;
+        let checksum = self
+            .materialize_source(storage, source_key, &input_path)
+            .await?;
         if expected_checksum.is_some_and(|expected| expected != checksum) {
             return Err(MediaProcessingError::Validation(
                 "staged source SHA-256 mismatch".to_string(),
@@ -962,22 +1042,15 @@ fn install_no_network_seccomp() -> std::io::Result<()> {
     Ok(())
 }
 
-async fn write_source_object(
-    storage: &SharedStorageBackend,
-    source_key: &ObjectKey,
-    target_path: &Path,
-) -> Result<(), MediaProcessingError> {
-    stage_source_object(storage, source_key, target_path)
-        .await
-        .map(|_| ())
-}
-
 async fn stage_source_object(
     storage: &SharedStorageBackend,
     source_key: &ObjectKey,
+    metadata: ObjectMetadata,
     target_path: &Path,
 ) -> Result<String, MediaProcessingError> {
-    let mut object = storage.get_object_stream(source_key, None).await?;
+    let mut object = storage
+        .get_object_stream_with_metadata(source_key, None, metadata)
+        .await?;
     let mut file = fs::File::create(target_path).await?;
     let mut digest = Sha256::new();
     let mut buffer = vec![0; 64 * 1024];
