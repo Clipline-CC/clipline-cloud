@@ -449,6 +449,9 @@ async fn assert_video_optimization_markers(db: Database) {
         clip.storage_key = Some(format!("objects/media/{title}/source.mp4"));
         ids.push(repos.clips.create(&clip).await.unwrap().id);
     }
+    // Clips are picked in id order, and ULIDs minted in the same millisecond sort
+    // randomly, so order the two ready clips by id.
+    ids[..2].sort();
     let next = || {
         let repos = repos.clone();
         async move {
@@ -457,11 +460,11 @@ async fn assert_video_optimization_markers(db: Database) {
                 .next_unoptimized_ready_source()
                 .await
                 .unwrap()
-                .map(|clip| clip.title)
+                .map(|clip| clip.id)
         }
     };
 
-    assert_eq!(next().await.as_deref(), Some("first"));
+    assert_eq!(next().await.as_ref(), Some(&ids[0]));
     repos
         .clips
         .record_video_optimization(&ids[0], "skipped")
@@ -481,7 +484,7 @@ async fn assert_video_optimization_markers(db: Database) {
             .as_deref(),
         Some("reencoded")
     );
-    assert_eq!(next().await.as_deref(), Some("second"));
+    assert_eq!(next().await.as_ref(), Some(&ids[1]));
     repos
         .record_optimized_source(
             &ids[1],
