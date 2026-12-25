@@ -60,9 +60,12 @@ Update web and worker processes together so every runner recognizes the new
 
 Artifact processing changes three source copies into one. For a 500 MiB source,
 the artifact job reads and stages approximately 500 MiB rather than 1,500 MiB.
-Separate S3 validation and optional transcoding still have their own reads.
-Checksums tie staged input to the clip record, and retries stage current storage
-bytes again. Files are not shared between jobs.
+S3 validation, optional transcoding, and artifacts share that staged copy, so a clip
+is normally downloaded once; an activated re-encode is reused from scratch instead of
+being downloaded back. A worker keeps at most two staged sources, matched on size,
+ETag, and modification time, and releases each after its artifacts are generated. An
+evicted source, a retry, or a job claimed by another worker stages current storage
+bytes again. Checksums tie staged input to the clip record.
 
 Processing remains serialized per worker, preserving heartbeat ownership and
 existing source mutation behavior. Use the existing
@@ -75,6 +78,28 @@ S3 inventory pages make bounded listing requests. Local inventory keeps bounded
 candidate memory and prunes completed subtrees, but an unordered filesystem still
 requires enumerating the root directory on each page. This reduces memory growth;
 it does not guarantee constant local enumeration work per page.
+
+## Resource usage follow-up (2026-12-24)
+
+Measured against `2561124` with release builds on aarch64 Linux containers.
+
+| Resource | Before | After |
+| --- | ---: | ---: |
+| Server RSS after 600 login attempts, four concurrent | 412–451 MB | 18–19 MB |
+| Idle PostgreSQL statements per 10 s, default concurrency | 160 | 11 |
+| Idle SQLite job queries per 20 s | 76–80 writer claims | 19–20 reads |
+| Owner totals, 10,000 of 100,000 clips, SQLite without statistics | 4.03 ms | 0.65 ms |
+| Owner totals, same shape, PostgreSQL buffers | 2,325 | 10 |
+| S3 bytes read per clip, artifacts only | 2.00x source | 1.00x |
+| S3 bytes read per clip, re-encoded fixture | 2.27x source | 1.00x |
+| S3 bytes read per clip, optimization skipped | 3.00x source | 1.00x |
+| Server binary | 37.1 MB | 22.7 MB |
+
+The server fixes glibc's mmap threshold at 1 MiB so Argon2 buffers return to the
+operating system. One dispatcher polls for all job slots. The usage index needs a
+visible heap for PostgreSQL index-only scans, which autovacuum maintains; it added 2%
+to the SQLite fixture's size. `crates/clipline-cloud-core/tests/worker_efficiency.rs`
+holds the download counts in place.
 
 ## Observability
 
