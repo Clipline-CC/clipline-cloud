@@ -734,6 +734,7 @@ dependencies = [
 name = "clipline-cloud-core"
 version = "1.3.8"
 dependencies = [
+ "async-trait",
  "bytes",
  "chrono",
  "clipline-cloud-db",
@@ -747,6 +748,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]
@@ -785,6 +787,7 @@ dependencies = [
  "http-body-util",
  "jiff",
  "lettre",
+ "libc",
  "rand 0.8.6",
  "reqwest",
  "serde",
