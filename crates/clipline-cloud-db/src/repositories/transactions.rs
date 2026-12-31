@@ -3,8 +3,8 @@ use serde_json::json;
 use sqlx::{types::Json, Postgres, Sqlite};
 
 use super::{
-    AbortUploadOutcome, BulkVisibilityUpdate, CreateUploadBundleOutcome, FinalizeUploadOutcome,
-    MergeGameCategoryOutcome, Repositories, SeparateGameCategoryNameOutcome,
+    AbortUploadOutcome, AdminAction, BulkVisibilityUpdate, CreateUploadBundleOutcome,
+    FinalizeUploadOutcome, MergeGameCategoryOutcome, Repositories, SeparateGameCategoryNameOutcome,
     RECORD_VIDEO_OPTIMIZATION_SQL, UPDATE_SOURCE_METADATA_SQL,
 };
 use crate::{
@@ -340,31 +340,37 @@ impl Repositories {
     pub async fn bulk_set_visibility_with_audit(
         &self,
         owner_user_id: &str,
-        updates: &[BulkVisibilityUpdate],
+        ids: Vec<String>,
         visibility: &str,
+        generate_share_id: fn() -> String,
         actor_user_id: Option<&str>,
         ip_address: Option<&str>,
-    ) -> DbResult<usize> {
+    ) -> DbResult<Option<Vec<BulkVisibilityUpdate>>> {
+        const UPDATE_SQL: &str = update_visibility_sql!("public_share_id");
+        let mut updates = ids
+            .into_iter()
+            .map(|clip_id| BulkVisibilityUpdate {
+                clip_id,
+                public_share_id: (visibility != "private").then(generate_share_id),
+            })
+            .collect::<Vec<_>>();
         match &self.clips.database {
             Database::Sqlite(pool) => {
                 let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
-                for update in updates {
-                    let rows = sqlx::query(
-                        "UPDATE clips
-                         SET visibility = ?, public_share_id = ?, updated_at = ?
-                         WHERE id = ? AND owner_user_id = ? AND status = 'ready' AND deleted_at IS NULL",
-                    )
-                    .bind(visibility)
-                    .bind(update.public_share_id.as_deref())
-                    .bind(now_utc())
-                    .bind(&update.clip_id)
-                    .bind(owner_user_id)
-                    .execute(&mut *transaction)
-                    .await?
-                    .rows_affected();
-                    if rows != 1 {
-                        return Err(sqlx::Error::RowNotFound.into());
-                    }
+                for update in &mut updates {
+                    let Some(share_id) = sqlx::query_scalar(UPDATE_SQL)
+                        .bind(visibility)
+                        .bind(visibility)
+                        .bind(update.public_share_id.take())
+                        .bind(now_utc())
+                        .bind(&update.clip_id)
+                        .bind(owner_user_id)
+                        .fetch_optional(&mut *transaction)
+                        .await?
+                    else {
+                        return Ok(None);
+                    };
+                    update.public_share_id = share_id;
 
                     let entry = bulk_audit_entry(
                         actor_user_id,
@@ -379,24 +385,24 @@ impl Repositories {
             }
             Database::Postgres(pool) => {
                 let mut transaction = pool.begin().await?;
-                let update_sql = crate::postgres_static(
-                    "UPDATE clips
-                     SET visibility = ?, public_share_id = ?, updated_at = ?
-                     WHERE id = ? AND owner_user_id = ? AND status = 'ready' AND deleted_at IS NULL",
-                );
-                for update in updates {
-                    let rows = sqlx::query(update_sql.clone())
+                let update_sql = crate::postgres_static(UPDATE_SQL);
+                // Acquire row locks in a consistent order without changing response order.
+                let mut ordered: Vec<_> = updates.iter_mut().collect();
+                ordered.sort_unstable_by(|a, b| a.clip_id.cmp(&b.clip_id));
+                for update in ordered {
+                    let Some(share_id) = sqlx::query_scalar(update_sql.clone())
                         .bind(visibility)
-                        .bind(update.public_share_id.as_deref())
+                        .bind(visibility)
+                        .bind(update.public_share_id.take())
                         .bind(now_utc())
                         .bind(&update.clip_id)
                         .bind(owner_user_id)
-                        .execute(&mut *transaction)
+                        .fetch_optional(&mut *transaction)
                         .await?
-                        .rows_affected();
-                    if rows != 1 {
-                        return Err(sqlx::Error::RowNotFound.into());
-                    }
+                    else {
+                        return Ok(None);
+                    };
+                    update.public_share_id = share_id;
 
                     let entry = bulk_audit_entry(
                         actor_user_id,
@@ -411,7 +417,110 @@ impl Repositories {
             }
         }
 
-        Ok(updates.len())
+        Ok(Some(updates))
+    }
+
+    pub async fn purge_user_if_current(
+        &self,
+        action: AdminAction<'_>,
+        ip_address: &str,
+    ) -> DbResult<bool> {
+        let target = action.target;
+        if !action.authorized()
+            || action.actor.id == target.id
+            || action.owner_user_id == Some(target.id.as_str())
+        {
+            return Ok(false);
+        }
+        let mut audit = NewAuditLogEntry::new("user.purged");
+        audit.actor_user_id = Some(action.actor.id.clone());
+        audit.target_type = Some("user".into());
+        audit.target_id = Some(target.id.clone());
+        audit.metadata_json = Some(Json(json!({ "username": target.username })));
+        audit.ip_address = Some(ip_address.into());
+
+        // Snapshot the exact keys under the same locks as deletion. The queue has no
+        // foreign keys to the account, and the worker never needs to recover its rows.
+        macro_rules! purge {
+            ($tx:ident, $sql:path, $lock:literal, $insert_audit:ident) => {{
+                let queued = sqlx::query($sql(concat!(
+                    "WITH uploads AS (SELECT storage_key, storage_upload_id, status
+                         FROM upload_sessions WHERE user_id = ? ", $lock, "),
+                     owned AS (SELECT storage_key, poster_key, thumbnail_key
+                         FROM clips WHERE owner_user_id = ? ", $lock, "),
+                     work(storage_key, upload_id) AS (
+                         SELECT storage_key, '' FROM uploads
+                         UNION ALL SELECT storage_key, storage_upload_id FROM uploads
+                             WHERE status <> 'completed' AND storage_upload_id IS NOT NULL
+                         UNION ALL SELECT storage_key, '' FROM owned
+                         UNION ALL SELECT poster_key, '' FROM owned
+                         UNION ALL SELECT thumbnail_key, '' FROM owned
+                         UNION ALL SELECT avatar_key, '' FROM users WHERE id = ?
+                     )
+                     INSERT INTO purge_cleanup(storage_key, upload_id, next_run_at)
+                     SELECT storage_key, upload_id, ? FROM work WHERE storage_key IS NOT NULL
+                     ON CONFLICT DO NOTHING"
+                )))
+                .bind(&target.id)
+                .bind(&target.id)
+                .bind(&target.id)
+                .bind(audit.created_at)
+                .execute(&mut *$tx)
+                .await?;
+                if queued.rows_affected() > 0 {
+                    sqlx::query($sql(
+                        "UPDATE jobs SET next_run_at = ? WHERE kind = 'cleanup_clip'
+                         AND status = 'pending' AND next_run_at > ?",
+                    ))
+                    .bind(audit.created_at)
+                    .bind(audit.created_at)
+                    .execute(&mut *$tx)
+                    .await?;
+                }
+                for statement in [
+                    "DELETE FROM upload_sessions WHERE user_id = ?",
+                    "DELETE FROM jobs WHERE target_type = 'clip' AND target_id IN
+                        (SELECT id FROM clips WHERE owner_user_id = ?)",
+                    "DELETE FROM clip_comments WHERE user_id = ?",
+                    "DELETE FROM sessions WHERE user_id = ?",
+                    "DELETE FROM device_tokens WHERE user_id = ?",
+                    "DELETE FROM reset_password_tokens WHERE user_id = ?",
+                    "DELETE FROM invitation_tokens WHERE created_by_user_id = ?",
+                    "UPDATE audit_log SET actor_user_id = NULL WHERE actor_user_id = ?",
+                    "DELETE FROM clips WHERE owner_user_id = ?",
+                    "DELETE FROM users WHERE id = ?",
+                ] {
+                    sqlx::query($sql(statement))
+                        .bind(&target.id)
+                        .execute(&mut *$tx)
+                        .await?;
+                }
+                $insert_audit(&mut $tx, &audit).await?;
+                $tx.commit().await?;
+                Ok(true)
+            }};
+        }
+        match &self.users.database {
+            Database::Sqlite(pool) => {
+                let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+                if !admin_action_current_sqlite(&mut tx, action).await? {
+                    return Ok(false);
+                }
+                purge!(tx, std::convert::identity, "", insert_audit_sqlite)
+            }
+            Database::Postgres(pool) => {
+                let mut tx = pool.begin().await?;
+                if !lock_admin_action_postgres(&mut tx, action).await? {
+                    return Ok(false);
+                }
+                purge!(
+                    tx,
+                    crate::postgres_static,
+                    "ORDER BY id FOR UPDATE",
+                    insert_audit_postgres
+                )
+            }
+        }
     }
 
     pub async fn update_password_and_revoke_credentials(
@@ -1317,6 +1426,63 @@ async fn insert_default_category_postgres(
     .execute(&mut **transaction)
     .await?;
     Ok(())
+}
+
+pub(super) async fn admin_action_current_sqlite(
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    action: AdminAction<'_>,
+) -> DbResult<bool> {
+    Ok(sqlx::query(
+        "SELECT 1 FROM users WHERE id = ? AND role = ? AND is_disabled = ? AND updated_at = ?
+         AND EXISTS (SELECT 1 FROM users WHERE id = ? AND role = ? AND NOT is_disabled AND updated_at = ?)
+         AND EXISTS (SELECT 1 FROM app_settings WHERE id = 1 AND owner_user_id IS ?)",
+    )
+    .bind(&action.target.id)
+    .bind(&action.target.role)
+    .bind(action.target.is_disabled)
+    .bind(action.target.updated_at)
+    .bind(&action.actor.id)
+    .bind(&action.actor.role)
+    .bind(action.actor.updated_at)
+    .bind(action.owner_user_id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .is_some())
+}
+
+pub(super) async fn lock_admin_action_postgres(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    action: AdminAction<'_>,
+) -> DbResult<bool> {
+    // Ownership is stored separately from role. Serialize both with the mutation.
+    if sqlx::query(
+        "SELECT 1 FROM app_settings WHERE id = 1 AND owner_user_id IS NOT DISTINCT FROM $1 FOR SHARE",
+    )
+    .bind(action.owner_user_id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .is_none()
+    {
+        return Ok(false);
+    }
+    let mut users = [action.actor, action.target];
+    users.sort_unstable_by_key(|user| &user.id);
+    for user in users {
+        if sqlx::query(
+            "SELECT 1 FROM users WHERE id = $1 AND role = $2 AND is_disabled = $3 AND updated_at = $4 FOR UPDATE",
+        )
+        .bind(&user.id)
+        .bind(&user.role)
+        .bind(user.is_disabled)
+        .bind(user.updated_at)
+        .fetch_optional(&mut **tx)
+        .await?
+        .is_none()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 async fn update_password_and_revoke_sqlite(

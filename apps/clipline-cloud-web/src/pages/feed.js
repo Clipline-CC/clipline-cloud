@@ -173,7 +173,7 @@ export function FeedPage({ route }) {
         ${isDefaultView ? renderHero(clips) : ""}
         <div class="feed-toolbar">
           <h2>Latest uploads</h2>
-          <select class="input" value=${query.sort} onChange=${(e) => setQ({ sort: e.target.value })}>
+          <select class="input" aria-label="Sort clips" value=${query.sort} onChange=${(e) => setQ({ sort: e.target.value })}>
             ${SORTS.map(([v, l]) => html`<option value=${v}>${l}</option>`)}
           </select>
           <div class="chips">
@@ -211,7 +211,7 @@ function renderHero(clips) {
     <section class="hero">
       <a class="hero-main" href=${shareHref(hero)}>
         <img src=${publicPosterPath(hero)} alt="" loading="lazy" />
-        <span class="hero-caption">▶ ${hero.title} — ${gameLabel(hero)} · ${formatDuration(hero.duration_ms)}</span>
+        <span class="hero-caption"><span class="hero-title">▶ ${hero.title}</span><span class="hero-game">${gameLabel(hero)} · ${formatDuration(hero.duration_ms)}</span></span>
       </a>
       <div class="hero-side">
         ${sideRows.map(

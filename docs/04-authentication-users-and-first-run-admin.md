@@ -68,6 +68,16 @@ network" confirmation (the *client* enforces this — doc 10; the *server* must 
 discovery + device-token endpoints). Device tokens carry `name`, `last_used_at`, optional
 `expires_at`, and are revocable from the web UI.
 
+`POST /api/v1/auth/logout` revokes only the credential used to authenticate the request.
+With a browser cookie, send the CSRF token and origin as usual; the server also clears the cookie.
+With `Authorization: Bearer …`, the server revokes that device token, even if a cookie is present.
+Other devices and browser sessions stay signed in. Newly issued device tokens have no scheduled
+expiry. Revoke a lost device from the account page rather than just deleting its local credentials.
+
+API responses default to `Cache-Control: no-store` and vary by cookie and authorization, including
+public clip and comment JSON with viewer-specific permissions. Public media and artwork retain
+their own cache policies.
+
 ### Discovery endpoint (§16) — called by the desktop app before login
 
 ```
@@ -115,12 +125,21 @@ GET    /api/v1/users/{id}
 PATCH  /api/v1/users/{id}
 DELETE /api/v1/users/{id}
 POST   /api/v1/users/{id}/reset-password
+POST   /api/v1/users/{id}/purge
 POST   /api/v1/me/change-password
 ```
 
 `POST /api/v1/users/{id}/reset-password` returns both the raw reset token and a browser-ready
 `/reset-password?token=...` URL. The web UI shows the reset URL with a copy action so owners and
 admins can create password setup links for users. Only the owner can reset an admin account.
+If a user's privileges change during reset or purge, reload the user and check their current
+role before retrying. Promoting a user invalidates outstanding reset links.
+
+Purge permanently removes the account and its clips. A successful response means the deletion,
+audit event and storage cleanup requests have committed together. The worker deletes media,
+previews and avatars and aborts outstanding multipart uploads asynchronously. Interrupted work
+resumes after restart; failed operations retry on later cleanup sweeps. Keep the worker running
+until cleanup finishes. Repeating the purge request is not necessary.
 
 ### First-run owner creation (§21)
 

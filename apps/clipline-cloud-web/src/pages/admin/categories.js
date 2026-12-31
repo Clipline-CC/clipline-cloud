@@ -100,9 +100,9 @@ export function AdminCategories({ data, reload, categoryId }) {
             ? html`<img class="category-icon-thumb" src=${category.icon_artwork_url} alt="" loading="lazy" />`
             : html`<span class="category-artwork-empty">—</span>`}</td>
           <td><strong>${category.display_name}</strong></td>
-          <td><div class="category-name-chips">${(category.reported_names || []).map((name) => html`<code>${name.reported_name}</code>`)}</div></td>
-          <td>${category.clip_count}</td>
-          <td><span class=${`category-status ${category.steamgriddb_game_id ? "is-matched" : ""}`}>${steamGridDbStatus(category, data?.steamgriddb_configured)}</span></td>
+          <td data-label="Reported names"><div class="category-name-chips">${(category.reported_names || []).map((name) => html`<code>${name.reported_name}</code>`)}</div></td>
+          <td data-label="Clips">${category.clip_count}</td>
+          <td data-label="SteamGridDB"><span class=${`category-status ${category.steamgriddb_game_id ? "is-matched" : ""}`}>${steamGridDbStatus(category, data?.steamgriddb_configured)}</span></td>
           <td><a class="btn" href=${gameCategoryPath(category.id)}>${icon("edit", { size: 14 })} Edit</a></td>
         </tr>`)}</tbody>
       </table></div>`}

@@ -78,7 +78,19 @@ impl FromStr for ArtworkKind {
 
 pub(crate) struct ImageAsset {
     pub(crate) bytes: Bytes,
-    pub(crate) content_type: String,
+    pub(crate) content_type: &'static str,
+}
+
+impl ImageAsset {
+    pub(crate) fn validated(bytes: Bytes, declared: &str) -> Result<Self, ApiError> {
+        let (content_type, _) = crate::raster::validate(declared, &bytes).map_err(|reason| {
+            ApiError::bad_gateway(format!("invalid SteamGridDB artwork: {reason}"))
+        })?;
+        Ok(Self {
+            bytes,
+            content_type,
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -221,10 +233,8 @@ pub(crate) async fn fetch_image(url: &str) -> Result<ImageAsset, ApiError> {
     let content_type = response
         .headers()
         .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| value.starts_with("image/"))
-        .ok_or_else(|| ApiError::bad_gateway("SteamGridDB returned non-image artwork"))?
-        .to_string();
+        .cloned()
+        .ok_or_else(|| ApiError::bad_gateway("SteamGridDB artwork has no content type"))?;
     let mut bytes = Vec::new();
     while let Some(chunk) = response
         .chunk()
@@ -238,11 +248,7 @@ pub(crate) async fn fetch_image(url: &str) -> Result<ImageAsset, ApiError> {
         }
         bytes.extend_from_slice(&chunk);
     }
-    let bytes = bytes::Bytes::from(bytes);
-    Ok(ImageAsset {
-        bytes,
-        content_type,
-    })
+    ImageAsset::validated(bytes.into(), content_type.to_str().unwrap_or_default())
 }
 
 async fn authenticated_get<T: for<'de> Deserialize<'de>>(
@@ -317,13 +323,15 @@ fn valid_artwork_url(value: &str) -> bool {
     let Ok(url) = Url::parse(value) else {
         return false;
     };
-    if url.scheme() != "https" {
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+    {
         return false;
     }
-    url.host_str().is_some_and(|host| {
-        let host = host.to_ascii_lowercase();
-        host == "steamgriddb.com" || host.ends_with(".steamgriddb.com")
-    })
+    url.host_str()
+        .is_some_and(|host| host == "steamgriddb.com" || host.ends_with(".steamgriddb.com"))
 }
 
 #[cfg(test)]
@@ -354,6 +362,33 @@ mod tests {
             "https://steamgriddb.com.example/abc.png"
         ));
         assert!(!valid_artwork_url("https://example.com/abc.png"));
+        assert!(valid_artwork_url("https://steamgriddb.com:443/abc.png"));
+        for url in [
+            "https://user@cdn2.steamgriddb.com/abc.png",
+            "https://:secret@steamgriddb.com/abc.png",
+            "https://cdn2.steamgriddb.com:8080/abc.png",
+            "https://steamgriddb.com@localhost/abc.png",
+        ] {
+            assert!(!valid_artwork_url(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn artwork_rejects_active_or_mislabelled_content_from_upstream_and_cache() {
+        for (content_type, bytes) in [
+            ("image/svg+xml", &b"<svg/>"[..]),
+            ("image/png", b"<html>"),
+            ("image/jpeg", b"GIF89a"),
+        ] {
+            let error = ImageAsset::validated(Bytes::from_static(bytes), content_type)
+                .err()
+                .expect("invalid artwork");
+            assert_eq!(error.status(), StatusCode::BAD_GATEWAY);
+        }
+        let image =
+            ImageAsset::validated(Bytes::from_static(b"GIF89a"), "image/gif; charset=binary")
+                .expect("GIF thumbnail");
+        assert_eq!(image.content_type, "image/gif");
     }
 
     #[test]

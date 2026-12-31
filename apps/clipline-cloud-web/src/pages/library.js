@@ -569,7 +569,7 @@ function RowsTable({ clips, query, onSort, selected, onToggleSelect }) {
   const size = sortHeaderState(query, SORT_COLUMNS.size);
   const duration = sortHeaderState(query, SORT_COLUMNS.duration);
   const uploaded = sortHeaderState(query, SORT_COLUMNS.uploaded);
-  return html`<table class="lib-table">
+  return html`<div class="table-wrap"><table class="lib-table clip-rows">
     <thead>
       <tr>
         <th class="row-select-cell"></th>
@@ -588,16 +588,16 @@ function RowsTable({ clips, query, onSort, selected, onToggleSelect }) {
           <input class="row-select" type="checkbox" checked=${selected?.has(clip.id)}
             aria-label=${`Select ${clip.title}`} onChange=${() => onToggleSelect?.(clip.id)} />
         </td>
-        <td><img class="row-thumb" src=${ownedThumbPath(clip)} alt="" width="64" height="36" loading="lazy" /></td>
-        <td><a href=${`/clip/${encodeURIComponent(clip.id)}`}>${clip.title}</a></td>
-        <td>${clip.game_display_name || clip.game_name || "—"}</td>
-        <td><span class=${`badge badge-${clip.visibility}`}>${clip.visibility}</span></td>
-        <td>${formatBytes(clip.file_size_bytes)}</td>
-        <td>${formatDuration(clip.duration_ms)}</td>
-        <td>${formatDate(clip.uploaded_at)}</td>
+        <td class="row-image"><img class="row-thumb" src=${ownedThumbPath(clip)} alt="" width="64" height="36" loading="lazy" /></td>
+        <td class="row-title"><a href=${`/clip/${encodeURIComponent(clip.id)}`}>${clip.title}</a></td>
+        <td class="row-game">${clip.game_display_name || clip.game_name || "—"}</td>
+        <td class="row-vis"><span class=${`badge badge-${clip.visibility}`}>${clip.visibility}</span></td>
+        <td class="row-size">${formatBytes(clip.file_size_bytes)}</td>
+        <td class="row-duration">${formatDuration(clip.duration_ms)}</td>
+        <td class="row-date">${formatDate(clip.uploaded_at)}</td>
       </tr>`)}
     </tbody>
-  </table>`;
+  </table></div>`;
 }
 
 function SkeletonGrid({ count = 8 }) {

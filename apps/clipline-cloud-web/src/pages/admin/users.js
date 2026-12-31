@@ -220,9 +220,9 @@ function UserRow({
       <div class="muted">${user.display_name || user.id}</div>
       ${user.email && html`<div class="muted">${user.email}</div>`}
     </td>
-    <td>
+    <td data-label="Role">
       ${roleEditable
-        ? html`<select class="input input-compact" value=${roleValue}
+        ? html`<select class="input input-compact" aria-label=${`Role for ${user.username}`} value=${roleValue}
             onChange=${(event) => {
               const nextRole = event.target.value;
               if (nextRole === user.role) return;
@@ -233,12 +233,12 @@ function UserRow({
           </select>`
         : user.role}
     </td>
-    <td>${statusBadge(user)}</td>
-    <td>
-      <strong>${formatBytes(user.storage_bytes || 0)}</strong>
-      <div class="muted">quota ${quotaLabel}</div>
+    <td data-label="Status">${statusBadge(user)}</td>
+    <td data-label="Storage">
+      <div><strong>${formatBytes(user.storage_bytes || 0)}</strong>
+        <div class="muted">quota ${quotaLabel}</div></div>
     </td>
-    <td>${formatDate(user.last_login_at)}</td>
+    <td data-label="Last login">${formatDate(user.last_login_at)}</td>
     <td>
       <div class="actions">
         <button class="btn" type="button" onClick=${() => onQuota(user)}>${icon("sliders", { size: 14 })} Quota</button>

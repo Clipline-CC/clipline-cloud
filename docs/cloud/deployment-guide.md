@@ -24,6 +24,10 @@ Do not run `latest` in production.
 - **Docker + Docker Compose** (Compose v2, i.e. `docker compose`).
 - **HTTPS for any real deployment.** Either an existing reverse proxy (e.g. Nginx Proxy Manager) in front
   of the app, or the bundled Caddy profile, which gets certificates automatically.
+  Set `CLIPLINE_PUBLIC_URL=https://clips.example.com` using your actual hostname. This enables
+  `Secure` session cookies and HSTS; forwarding `X-Forwarded-Proto` alone does not. Restrict
+  direct access to the HTTP backend. Plain HTTP exposes passwords, cookies and device tokens
+  to anyone who can observe the traffic, including on a LAN.
 - **A storage choice:** local disk (default) or an S3-compatible bucket.
 - **A database choice:** SQLite (default) or Postgres.
 - **A public URL.** Set `CLIPLINE_PUBLIC_URL` to the `https://` fallback origin (used when a request
@@ -197,6 +201,8 @@ Use the default or Postgres/S3 profile, publish port `8080` on the host, and put
 3. If your proxy sits at a known, trusted IP and you want audit logs to record real client IPs, set
    `CLIPLINE_TRUSTED_PROXY_HOPS` to the proxy's IP address (or container IP). `X-Forwarded-For` is ignored unless
    the socket peer is a configured trusted proxy.
+   Login and public traffic limits count IPv4-mapped connections as their IPv4 address and
+   native IPv6 clients by `/64`. Public view counts use the same grouping for repeat views.
 
    ```sh
    CLIPLINE_IMAGE=ghcr.io/clipline-cc/clipline-cloud:1.3.9 \

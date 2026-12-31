@@ -22,13 +22,9 @@ claim mechanism so the future worker-container split (doc 14) needs **no schema 
 
 ### Clip lifecycle (§13)
 
-Clipline already produces playable MP4, so **no server-side transcoding in v1.** After finalize
-(doc 05), a durable `validate_object` job confirms the stored object exists and matches expected
-size, then transitions the clip to `ready`. Post-v1 video optimization/compression, if enabled, is
-a doc-14 job layered on top of this lifecycle and must never make a validated upload unplayable.
-
-> Thumbnail/poster generation and ffprobe metadata backfill are **Phase 2** jobs (doc 12) — so the
-> Phase-1 library shows placeholders, intentionally.
+After upload completion (doc 05), a durable `validate_object` job checks the stored bytes and
+probes the source video. **`ffprobe` is required**, even when video optimization is enabled.
+A thumbnail or poster can be retried after publication; a failed source probe cannot be skipped.
 
 States: `created` → `uploading` → `processing` → `ready`, plus `failed` and `deleted` (soft-delete).
 Because jobs are persisted, a restart during processing **resumes** rather than stranding a clip; a
@@ -68,9 +64,11 @@ worker-container split (doc 14) safe with **no schema change.**
 
 ### `validate_object` (§13)
 
-Confirms the stored object exists and matches expected size (via `head_object`), then transitions
-the clip to `ready`. On S3 without native checksums, this is also where the **asynchronous
-whole-object SHA-256 verification** happens (stream the object) — see doc 05's integrity note.
+The worker checks object size and, on S3 without native checksums, verifies the whole-object
+SHA-256 asynchronously (doc 05). It requires an MP4-family container with a video stream.
+If full-length VOD uploads are disabled, a missing duration or a duration at or above the current
+threshold fails validation. Only validated clips can become `ready`. Renaming a WebM file or
+supplying a shorter duration in the upload request does not change the result.
 
 ### Failure modes this milestone owns (§27)
 
@@ -87,7 +85,7 @@ whole-object SHA-256 verification** happens (stream the object) — see doc 05's
 - [x] `job_lock_timeout`-based stale-lock requeue (crashed-runner recovery)
 - [x] Retry with backoff up to `max_attempts`; exhaustion → `status = 'dead'` with `last_error`
 - [x] Enqueue API used by doc 05 finalize (`validate_object` for the new clip)
-- [x] `validate_object` handler: `head_object` exists + size matches → clip `ready`; mismatch/missing → fail/retry
+- [x] `validate_object` checks stored size, media format and VOD policy before `ready`
 - [x] S3-mode async whole-object SHA-256 verification path inside `validate_object` (when native checksums are off)
 - [x] Clip state machine enforced: `created`→`uploading`→`processing`→`ready`, plus `failed`/`deleted`
 - [x] Soft-delete (`deleted` + `deleted_at`) supported for the clips delete path (used by doc 07)

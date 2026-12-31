@@ -10,6 +10,7 @@ mod logging;
 mod mail;
 mod media;
 mod operator;
+mod raster;
 mod steamgriddb;
 mod uploads;
 mod validation;
@@ -616,12 +617,7 @@ async fn public_read_budget(request: Request<Body>, next: Next) -> Response {
             .get::<ClientIp>()
             .map(|ip| ip.0.as_str())
             .unwrap_or("unknown");
-        let source = match actor.parse::<std::net::IpAddr>() {
-            Ok(std::net::IpAddr::V6(ip)) => {
-                std::net::Ipv6Addr::from(u128::from(ip) & (!0u128 << 64)).to_string()
-            }
-            _ => actor.to_string(),
-        };
+        let source = limits::source_key(actor);
         let query = request.uri().query().unwrap_or("");
         if url::form_urlencoded::parse(query.as_bytes())
             .any(|(key, value)| key == "q" && !value.trim().is_empty())
@@ -786,8 +782,19 @@ async fn secure_headers(
     request: Request<Body>,
     next: Next,
 ) -> Response {
+    let path = request.uri().path();
+    let api = path.starts_with("/api/");
+    let public = path.starts_with("/api/v1/public/");
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
+    // Public clip and comment JSON can also contain viewer-specific permissions.
+    if api && !(public && headers.contains_key(header::CACHE_CONTROL)) {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        headers.append(
+            header::VARY,
+            HeaderValue::from_static("Cookie, Authorization"),
+        );
+    }
     if !headers.contains_key(HeaderName::from_static("content-security-policy")) {
         headers.insert(
             HeaderName::from_static("content-security-policy"),
@@ -1405,6 +1412,111 @@ mod tests {
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
+    fn assert_api_no_store(response: &Response) {
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let vary = response
+            .headers()
+            .get_all(header::VARY)
+            .iter()
+            .flat_map(|v| v.to_str().unwrap().split(','))
+            .map(|v| v.trim().to_ascii_lowercase())
+            .collect::<Vec<_>>();
+        assert!(vary.iter().any(|v| v == "cookie"));
+        assert!(vary.iter().any(|v| v == "authorization"));
+    }
+
+    #[tokio::test]
+    async fn authenticated_api_and_expired_credentials_are_not_cacheable() {
+        use sha2::{Digest, Sha256};
+
+        let test = test_router().await;
+        let admin = test
+            .repositories
+            .users
+            .create(&NewUser::new("cache-admin", "hash", "admin"))
+            .await
+            .unwrap();
+        let token = clipline_cloud_db::NewDeviceToken::new(
+            &admin.id,
+            "desktop",
+            format!("{:x}", Sha256::digest(b"cache-test")),
+        );
+        test.repositories
+            .device_tokens
+            .create(&token)
+            .await
+            .unwrap();
+        for (method, uri, expected) in [
+            ("GET", "/api/v1/auth/me", StatusCode::OK),
+            ("GET", "/api/v1/auth/device-tokens", StatusCode::OK),
+            ("GET", "/api/v1/auth/sessions", StatusCode::OK),
+            ("GET", "/api/v1/users", StatusCode::OK),
+            ("GET", "/api/v1/admin/settings", StatusCode::OK),
+            ("POST", "/api/v1/auth/logout", StatusCode::OK),
+            ("GET", "/api/v1/auth/me", StatusCode::UNAUTHORIZED),
+        ] {
+            let request = request_with_connect_info(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, "Bearer cache-test")
+                    .body(Body::empty())
+                    .unwrap(),
+            );
+            let response = test.app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected, "{uri}");
+            assert_api_no_store(&response);
+        }
+    }
+
+    #[tokio::test]
+    async fn public_view_debounce_uses_the_same_source_as_the_budget() {
+        let test = test_router().await;
+        let owner = test
+            .repositories
+            .users
+            .create(&NewUser::new("viewer-test", "hash", "user"))
+            .await
+            .unwrap();
+        let mut clip = clipline_cloud_db::NewClip::new(&owner.id, "shared", "local");
+        clip.status = "ready".into();
+        clip.visibility = "public".into();
+        clip.public_share_id = Some("c_viewtest".into());
+        test.repositories.clips.create(&clip).await.unwrap();
+
+        for (ip, expected) in [
+            ("2001:db8:1:2::1", StatusCode::OK),
+            ("2001:db8:1:2::2", StatusCode::TOO_MANY_REQUESTS),
+            ("2001:db8:1:3::2", StatusCode::OK),
+            ("192.0.2.1", StatusCode::OK),
+            ("::ffff:192.0.2.1", StatusCode::TOO_MANY_REQUESTS),
+            ("::ffff:192.0.2.2", StatusCode::OK),
+        ] {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/api/v1/public/clips/c_viewtest/view")
+                .extension(ConnectInfo(SocketAddr::new(ip.parse().unwrap(), 8080)))
+                .body(Body::empty())
+                .unwrap();
+            let response = test.app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected, "{ip}");
+        }
+        let request = request_with_connect_info(
+            Request::builder()
+                .uri("/api/v1/public/clips/c_viewtest")
+                .body(Body::empty())
+                .unwrap(),
+        );
+        let response = test.app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_api_no_store(&response);
+        let body = to_bytes(response.into_body(), 8192).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["view_count"],
+            4
+        );
+    }
+
     #[tokio::test]
     async fn avatar_route_allows_body_larger_than_global_limit() {
         let test = test_router().await;
@@ -1440,6 +1552,7 @@ mod tests {
             .await
             .expect("login response");
         assert_eq!(login_response.status(), StatusCode::OK);
+        assert_api_no_store(&login_response);
         let cookie = login_response
             .headers()
             .get(header::SET_COOKIE)
@@ -1459,27 +1572,44 @@ mod tests {
             .and_then(Value::as_str)
             .expect("csrf token");
 
+        let mut avatar = include_bytes!("share-fallback.jpg").to_vec();
+        avatar.resize(config::DEFAULT_REQUEST_BODY_LIMIT_BYTES + 1, 0);
         let avatar_request = request_with_connect_info(
             Request::builder()
                 .method("PUT")
                 .uri("/api/v1/me/avatar")
-                .header(header::CONTENT_TYPE, "image/png")
+                .header(header::CONTENT_TYPE, "image/jpeg")
                 .header(header::COOKIE, cookie)
                 .header(header::ORIGIN, "http://localhost:8080")
                 .header(
                     HeaderName::from_static("x-csrf-token"),
                     HeaderValue::from_str(csrf_token).expect("csrf header"),
                 )
-                .body(Body::from(vec![
-                    0;
-                    config::DEFAULT_REQUEST_BODY_LIMIT_BYTES + 1
-                ]))
+                .body(Body::from(avatar))
                 .expect("avatar request"),
         );
 
-        let response = test.app.oneshot(avatar_request).await.expect("response");
-
+        let response = test
+            .app
+            .clone()
+            .oneshot(avatar_request)
+            .await
+            .expect("response");
         assert_eq!(response.status(), StatusCode::OK);
+        assert_api_no_store(&response);
+
+        let public = request_with_connect_info(
+            Request::builder()
+                .uri(format!("/api/v1/public/users/{username}/avatar"))
+                .body(Body::empty())
+                .unwrap(),
+        );
+        let response = test.app.oneshot(public).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "public, no-cache"
+        );
     }
 
     #[test]

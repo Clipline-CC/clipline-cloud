@@ -129,14 +129,15 @@ pub enum MediaProcessingError {
     Validation(String),
 }
 
-type SourceCache = Arc<tokio::sync::Mutex<VecDeque<CachedSource>>>;
+type SourceCache = Arc<tokio::sync::Mutex<VecDeque<Arc<CachedSource>>>>;
 
 #[derive(Debug)]
 struct CachedSource {
     key: String,
     version: String,
     checksum_sha256: String,
-    directory: Arc<ScratchDir>,
+    directory: ScratchDir,
+    mp4_probe: tokio::sync::OnceCell<ValidatedMediaMetadata>,
 }
 
 fn source_version(metadata: &ObjectMetadata) -> String {
@@ -173,16 +174,15 @@ impl MediaProcessor {
         }
     }
 
-    /// Links the staged source into `input` and returns its SHA-256.
     async fn materialize_source(
         &self,
         storage: &SharedStorageBackend,
         key: &ObjectKey,
         input: &Path,
-    ) -> Result<String, MediaProcessingError> {
-        let (directory, checksum) = self.staged_source(storage, key).await?;
-        fs::hard_link(directory.path().join("source.mp4"), input).await?;
-        Ok(checksum)
+    ) -> Result<Arc<CachedSource>, MediaProcessingError> {
+        let source = self.staged_source(storage, key).await?;
+        fs::hard_link(source.directory.path().join("source.mp4"), input).await?;
+        Ok(source)
     }
 
     /// Hashes the stored source while staging it, so later stages of the same clip
@@ -192,7 +192,8 @@ impl MediaProcessor {
         storage: &SharedStorageBackend,
         key: &ObjectKey,
     ) -> Result<String, MediaProcessingError> {
-        Ok(self.staged_source(storage, key).await?.1)
+        let source = self.staged_source(storage, key).await?;
+        Ok(source.checksum_sha256.clone())
     }
 
     /// Releases the scratch space held for a source no later stage will read.
@@ -213,17 +214,18 @@ impl MediaProcessor {
     ) -> Result<(), MediaProcessingError> {
         let staged = candidate._scratch.path().join("source.mp4");
         fs::rename(&candidate.output_path, staged).await?;
-        self.cache_source(CachedSource {
+        self.cache_source(Arc::new(CachedSource {
             key: key.as_str().into(),
             version: source_version(stored),
             checksum_sha256: candidate.checksum_sha256,
-            directory: Arc::new(candidate._scratch),
-        })
+            directory: candidate._scratch,
+            mp4_probe: tokio::sync::OnceCell::new_with(Some(candidate.metadata)),
+        }))
         .await;
         Ok(())
     }
 
-    async fn cache_source(&self, source: CachedSource) {
+    async fn cache_source(&self, source: Arc<CachedSource>) {
         let mut cache = self.source_cache.lock().await;
         cache.retain(|entry| entry.key != source.key);
         // Keep at most two immutable source downloads. Each attempt and each
@@ -238,34 +240,78 @@ impl MediaProcessor {
         &self,
         storage: &SharedStorageBackend,
         key: &ObjectKey,
-    ) -> Result<(Arc<ScratchDir>, String), MediaProcessingError> {
-        let metadata = storage.head_object(key).await?;
+    ) -> Result<Arc<CachedSource>, MediaProcessingError> {
+        let source = self
+            .take_or_stage_source(storage, key, storage.head_object(key).await?)
+            .await?;
+        self.cache_source(source.clone()).await;
+        Ok(source)
+    }
+
+    // Check out even cache hits so dropping a pending upload probe releases its scratch lease.
+    async fn take_or_stage_source(
+        &self,
+        storage: &SharedStorageBackend,
+        key: &ObjectKey,
+        metadata: ObjectMetadata,
+    ) -> Result<Arc<CachedSource>, MediaProcessingError> {
         let version = source_version(&metadata);
         {
             let mut cache = self.source_cache.lock().await;
-            if let Some(index) = cache
-                .iter()
-                .position(|entry| entry.key == key.as_str() && entry.version == version)
-            {
+            if let Some(index) = cache.iter().position(|entry| entry.key == key.as_str()) {
                 let entry = cache.remove(index).expect("cache index");
-                let staged = (entry.directory.clone(), entry.checksum_sha256.clone());
-                cache.push_back(entry);
-                return Ok(staged);
+                if entry.version == version {
+                    return Ok(entry);
+                }
             }
         }
         // Network downloads run outside the cache lock so another owner's
         // short clip can progress while a large source is being downloaded.
-        let scratch = Arc::new(ScratchDir::create().await?);
-        let cached = scratch.path().join("source.mp4");
-        let checksum = stage_source_object(storage, key, metadata, &cached).await?;
-        self.cache_source(CachedSource {
+        let directory = ScratchDir::create().await?;
+        let cached = directory.path().join("source.mp4");
+        let checksum_sha256 = stage_source_object(storage, key, metadata, &cached).await?;
+        Ok(Arc::new(CachedSource {
             key: key.as_str().into(),
             version,
-            checksum_sha256: checksum.clone(),
-            directory: scratch.clone(),
-        })
-        .await;
-        Ok((scratch, checksum))
+            checksum_sha256,
+            directory,
+            mp4_probe: Default::default(),
+        }))
+    }
+
+    pub(crate) async fn probe_upload(
+        &self,
+        storage: &SharedStorageBackend,
+        key: &ObjectKey,
+        metadata: ObjectMetadata,
+        expected_checksum: Option<&str>,
+    ) -> Result<ValidatedMediaMetadata, MediaProcessingError> {
+        let source = self.take_or_stage_source(storage, key, metadata).await?;
+        if expected_checksum.is_some_and(|expected| expected != source.checksum_sha256) {
+            return Err(MediaProcessingError::Validation(
+                "uploaded object SHA-256 mismatch".into(),
+            ));
+        }
+        let scratch = ScratchDir::create().await?;
+        let input = scratch.path().join("source.mp4");
+        fs::hard_link(source.directory.path().join("source.mp4"), &input).await?;
+        scratch.prepare_for_sandbox(&self.config).await?;
+        let probe = self.probe_staged_mp4(&source, &input).await?;
+        self.cache_source(source).await;
+        Ok(probe)
+    }
+
+    // A probe belongs to these staged bytes, never to a clip ID or storage key alone.
+    async fn probe_staged_mp4(
+        &self,
+        source: &CachedSource,
+        input: &Path,
+    ) -> Result<ValidatedMediaMetadata, MediaProcessingError> {
+        source
+            .mp4_probe
+            .get_or_try_init(|| self.probe_file(input))
+            .await
+            .cloned()
     }
 
     pub async fn probe_metadata(
@@ -279,7 +325,7 @@ impl MediaProcessor {
             .await?;
         scratch.prepare_for_sandbox(&self.config).await?;
 
-        self.probe_file(&input_path).await
+        validate_probe_output(self.inspect_file(&input_path).await?)
     }
 
     /// Artifacts are the last stage to read a source, so its staged copy is released
@@ -315,22 +361,22 @@ impl MediaProcessor {
     ) -> Result<ValidatedMediaMetadata, MediaProcessingError> {
         let scratch = ScratchDir::create().await?;
         let input_path = scratch.path().join("source.mp4");
-        let checksum = self
+        let source = self
             .materialize_source(storage, source_key, &input_path)
             .await?;
-        if expected_checksum.is_some_and(|expected| expected != checksum) {
+        if expected_checksum.is_some_and(|expected| expected != source.checksum_sha256) {
             return Err(MediaProcessingError::Validation(
                 "staged source SHA-256 mismatch".to_string(),
             ));
         }
         scratch.prepare_for_sandbox(&self.config).await?;
-        let metadata = self.probe_file(&input_path).await?;
+        let metadata = self.probe_staged_mp4(&source, &input_path).await?;
         let mut args = vec![
             os("-v"), os("error"), os("-nostdin"),
             os("-protocol_whitelist"), os("file,pipe"),
             os("-threads"), os("1"), os("-i"), input_path.as_os_str().to_os_string(),
             os("-filter_complex_threads"), os("1"), os("-filter_complex"),
-            os("[0:v:0]split=2[a][b];[a]scale=320:-2:force_original_aspect_ratio=decrease[thumb];[b]scale=1280:-2:force_original_aspect_ratio=decrease[poster]"),
+            os("[0:V:0]split=2[a][b];[a]scale=320:-2:force_original_aspect_ratio=decrease[thumb];[b]scale=1280:-2:force_original_aspect_ratio=decrease[poster]"),
         ];
         for (label, filename) in [("[thumb]", "thumbnail.jpg"), ("[poster]", "poster.jpg")] {
             args.extend([
@@ -388,7 +434,7 @@ impl MediaProcessor {
             os("-i"),
             input_path.as_os_str().to_os_string(),
             os("-map"),
-            os("0:v:0"),
+            os("0:V:0"),
             os("-map"),
             os("0:a?"),
             os("-c:v"),
@@ -459,13 +505,14 @@ impl MediaProcessor {
         let scratch = ScratchDir::create().await?;
         let input_path = scratch.path().join("source.mp4");
         let output_path = scratch.path().join("faststart.mp4");
-        self.materialize_source(storage, source_key, &input_path)
+        let source = self
+            .materialize_source(storage, source_key, &input_path)
             .await?;
         if moov_precedes_mdat(&input_path).await? {
             return Ok(None);
         }
         scratch.prepare_for_sandbox(&self.config).await?;
-        let source_metadata = self.probe_file(&input_path).await?;
+        let source_metadata = self.probe_staged_mp4(&source, &input_path).await?;
 
         let mut remux_config = self.config.clone();
         remux_config.timeout = self.config.optimization_timeout;
@@ -562,6 +609,8 @@ impl MediaProcessor {
                 os("1"),
                 os("-i"),
                 input_path.as_os_str().to_os_string(),
+                os("-map"),
+                os("0:V:0"),
                 os("-an"),
                 os("-vf"),
                 os(&vf),
@@ -606,6 +655,10 @@ impl MediaProcessor {
         &self,
         path: &Path,
     ) -> Result<ValidatedMediaMetadata, MediaProcessingError> {
+        validate_mp4_probe(self.inspect_file(path).await?)
+    }
+
+    async fn inspect_file(&self, path: &Path) -> Result<FfprobeOutput, MediaProcessingError> {
         let output = self
             .run_media_command(
                 &self.config.ffprobe_bin,
@@ -618,14 +671,14 @@ impl MediaProcessor {
                     os("1"),
                     os("-print_format"),
                     os("json"),
+                    os("-show_error"),
                     os("-show_format"),
                     os("-show_streams"),
                     path.as_os_str().to_os_string(),
                 ],
             )
             .await?;
-        let parsed = serde_json::from_slice::<FfprobeOutput>(&output.stdout)?;
-        validate_probe_output(parsed)
+        Ok(serde_json::from_slice(&output.stdout)?)
     }
 }
 
@@ -718,6 +771,17 @@ async fn run_media_command(
         )));
     }
     if !output.status.success() {
+        // Only a structured invalid-input error proves corrupt media. A crashed
+        // probe, missing library or temporary I/O failure must remain retryable.
+        const AVERROR_INVALIDDATA: i64 = -1_094_995_529;
+        if program == config.ffprobe_bin
+            && serde_json::from_slice::<serde_json::Value>(&output.stdout)
+                .is_ok_and(|json| json["error"]["code"].as_i64() == Some(AVERROR_INVALIDDATA))
+        {
+            return Err(MediaProcessingError::Validation(
+                "ffprobe rejected invalid media".into(),
+            ));
+        }
         return Err(MediaProcessingError::ProcessFailed {
             program: program.to_string(),
             stderr: stderr_string(&output.stderr),
@@ -1065,9 +1129,11 @@ async fn stage_source_object(
         copied += count as u64;
     }
     if copied != object.content_length {
-        return Err(MediaProcessingError::Validation(
-            "source stream ended early".to_string(),
-        ));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "source stream ended early",
+        )
+        .into());
     }
     file.flush().await?;
     tracing::debug!(event = "media.source_staged", scratch_bytes = copied, source_key = %source_key);
@@ -1191,17 +1257,29 @@ impl Drop for ScratchDir {
 
 #[derive(Debug, Deserialize)]
 struct FfprobeOutput {
+    #[serde(default)]
     streams: Vec<FfprobeStream>,
     format: Option<FfprobeFormat>,
 }
 
 #[derive(Debug, Deserialize)]
 struct FfprobeFormat {
+    format_name: Option<String>,
     duration: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct FfprobeDisposition {
+    attached_pic: i32,
+    timed_thumbnails: i32,
+    still_image: i32,
 }
 
 #[derive(Debug, Deserialize)]
 struct FfprobeStream {
+    #[serde(default)]
+    disposition: FfprobeDisposition,
     codec_type: Option<String>,
     codec_name: Option<String>,
     width: Option<i64>,
@@ -1211,13 +1289,40 @@ struct FfprobeStream {
     duration: Option<String>,
 }
 
+fn validate_mp4_probe(
+    output: FfprobeOutput,
+) -> Result<ValidatedMediaMetadata, MediaProcessingError> {
+    let format = output
+        .format
+        .as_ref()
+        .and_then(|format| format.format_name.as_deref());
+    if !format.is_some_and(|names| names.split(',').any(|name| name == "mp4")) {
+        return Err(MediaProcessingError::Validation(
+            "uploaded object is not an MP4 container".into(),
+        ));
+    }
+    let metadata = validate_probe_output(output)?;
+    if metadata.width.is_none()
+        || metadata.height.is_none()
+        || matches!(metadata.video_codec.as_deref(), None | Some("unknown"))
+    {
+        return Err(MediaProcessingError::Validation(
+            "MP4 is missing a valid video stream".into(),
+        ));
+    }
+    Ok(metadata)
+}
+
 fn validate_probe_output(
     output: FfprobeOutput,
 ) -> Result<ValidatedMediaMetadata, MediaProcessingError> {
-    let video = output
-        .streams
-        .iter()
-        .find(|stream| stream.codec_type.as_deref() == Some("video"));
+    let videos = output.streams.iter().filter(|stream| {
+        stream.codec_type.as_deref() == Some("video")
+            && stream.disposition.attached_pic == 0
+            && stream.disposition.timed_thumbnails == 0
+            && stream.disposition.still_image == 0
+    });
+    let video = videos.clone().next();
     let audio = output
         .streams
         .iter()
@@ -1227,7 +1332,9 @@ fn validate_probe_output(
         .format
         .as_ref()
         .and_then(|format| parse_duration_ms(format.duration.as_deref()))
-        .or_else(|| video.and_then(|stream| parse_duration_ms(stream.duration.as_deref())))
+        .into_iter()
+        .chain(videos.filter_map(|stream| parse_duration_ms(stream.duration.as_deref())))
+        .max()
         .map(validate_duration_ms)
         .transpose()?;
     let width = video
@@ -1556,6 +1663,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_upload_probe_releases_new_and_reused_scratch() {
+        use clipline_cloud_storage::LocalStorage;
+
+        let temp = tempfile::tempdir().unwrap();
+        let storage: SharedStorageBackend =
+            Arc::new(LocalStorage::new(temp.path().join("objects")));
+        let key = MediaObjectKeys::generate().unwrap().source;
+        let source = temp.path().join("fixture.mp4");
+        fs::write(&source, b"upload").await.unwrap();
+        storage
+            .put_file(&key, &source, PutObjectMetadata::new("video/mp4"))
+            .await
+            .unwrap();
+        let processor = MediaProcessor::new(MediaProcessingConfig {
+            ffprobe_bin: temp.path().join("missing-ffprobe").display().to_string(),
+            ..Default::default()
+        });
+
+        for reuse in [false, true] {
+            let metadata = storage.head_object(&key).await.unwrap();
+            let staged = if reuse {
+                processor.source_checksum(&storage, &key).await.unwrap();
+                Some(
+                    processor.source_cache.lock().await[0]
+                        .directory
+                        .path
+                        .clone(),
+                )
+            } else {
+                None
+            };
+            assert!(matches!(
+                processor.probe_upload(&storage, &key, metadata, None).await,
+                Err(MediaProcessingError::Io(_))
+            ));
+            assert!(processor.source_cache.lock().await.is_empty());
+            if let Some(path) = staged {
+                assert!(!path.exists());
+            }
+        }
+    }
+
+    #[tokio::test]
     #[ignore = "requires ffmpeg and ffprobe"]
     async fn shared_artifact_processing_probes_and_generates_both_images() {
         use clipline_cloud_storage::LocalStorage;
@@ -1621,11 +1771,48 @@ mod tests {
     }
 
     #[test]
+    fn mp4_validation_requires_an_exact_format_token_and_a_video_track_not_cover_art() {
+        for (format, attached, codec, width) in [
+            (None, 0, "h264", 320),
+            (Some("notmp4"), 0, "h264", 320),
+            (Some("mov,mp4,m4a,3gp,3g2,mj2"), 1, "mjpeg", 320),
+            (Some("mp4"), 0, "unknown", 320),
+            (Some("mp4"), 0, "h264", 0),
+        ] {
+            let output = serde_json::from_value(serde_json::json!({
+                "format": {"format_name": format, "duration": "1"},
+                "streams": [{
+                    "codec_type": "video", "codec_name": codec, "width": width, "height": 180,
+                    "disposition": {"attached_pic": attached}
+                }]
+            }))
+            .unwrap();
+            assert!(validate_mp4_probe(output).is_err(), "{format:?} / {codec}");
+        }
+    }
+
+    #[test]
+    fn short_container_duration_does_not_hide_a_longer_video_track() {
+        let output = serde_json::from_value(serde_json::json!({
+            "format": {"format_name": "mp4", "duration": "1"},
+            "streams": [
+                {"codec_type": "video", "codec_name": "h264", "width": 320, "height": 180, "duration": "1"},
+                {"codec_type": "video", "codec_name": "h264", "width": 320, "height": 180, "duration": "60"}
+            ]
+        })).unwrap();
+        assert_eq!(
+            validate_mp4_probe(output).unwrap().duration_ms,
+            Some(60_000)
+        );
+    }
+
+    #[test]
     fn validates_sane_ffprobe_metadata() {
         let output = FfprobeOutput {
             streams: vec![
                 FfprobeStream {
                     codec_type: Some("video".to_string()),
+                    disposition: Default::default(),
                     codec_name: Some("h264".to_string()),
                     width: Some(1920),
                     height: Some(1080),
@@ -1635,6 +1822,7 @@ mod tests {
                 },
                 FfprobeStream {
                     codec_type: Some("audio".to_string()),
+                    disposition: Default::default(),
                     codec_name: Some("aac".to_string()),
                     width: None,
                     height: None,
@@ -1644,11 +1832,12 @@ mod tests {
                 },
             ],
             format: Some(FfprobeFormat {
+                format_name: Some("mov,mp4,m4a,3gp,3g2,mj2".to_string()),
                 duration: Some("12.345".to_string()),
             }),
         };
 
-        let metadata = validate_probe_output(output).expect("metadata");
+        let metadata = validate_mp4_probe(output).expect("metadata");
 
         assert_eq!(metadata.duration_ms, Some(12_345));
         assert_eq!(metadata.width, Some(1920));
@@ -1663,6 +1852,7 @@ mod tests {
         let output = FfprobeOutput {
             streams: vec![FfprobeStream {
                 codec_type: Some("video".to_string()),
+                disposition: Default::default(),
                 codec_name: Some("h264".to_string()),
                 width: Some(99_999),
                 height: Some(1080),
@@ -1671,6 +1861,7 @@ mod tests {
                 duration: None,
             }],
             format: Some(FfprobeFormat {
+                format_name: Some("mp4".to_string()),
                 duration: Some("12".to_string()),
             }),
         };

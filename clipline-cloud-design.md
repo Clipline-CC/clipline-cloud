@@ -489,7 +489,7 @@ A future version can add direct-to-S3 multipart (client uploads parts straight t
 
 ## 13. Clip Lifecycle and Processing
 
-Clipline already produces playable MP4, so **no server-side transcoding in v1**. After finalize, a durable `validate_object` job (§7) confirms the stored object exists and matches expected size, then transitions the clip to `ready`. Thumbnail/poster generation and ffprobe metadata backfill are **Phase 2** jobs (so the Phase-1 library shows placeholders — intentional).
+After finalize, a durable `validate_object` job (§7) checks the stored object and uses `ffprobe` to verify an MP4-family video and enforce the current VOD duration policy before `ready`. Preview generation and optional optimization do not replace validation.
 
 States: `created` → `uploading` → `processing` → `ready`, plus `failed` and `deleted` (soft-delete). Because jobs are persisted, a restart during processing resumes rather than stranding a clip; a job that exhausts `max_attempts` is marked `dead` and surfaced in the admin UI.
 
@@ -510,9 +510,9 @@ Video seeking requires HTTP range support, so the media endpoint is range-aware 
 Each clip has a `visibility` and, when shared, a `public_share_id`.
 
 - Marking a clip public activates a random `public_share_id`; URL form: `https://clips.example.com/c/{share_id}`.
-- The public page (no login) shows player, title, game, date, duration. It exposes no owner metadata, no edit/delete controls.
+- The public page shows the video and public author details (display name, username and optional avatar). Anonymous viewers have no edit/delete controls and do not receive private account details.
 - Reverting to private makes the public page return **404** (not 403) for anonymous users — 403 would confirm the clip exists.
-- Public links are **stable until revoked**; expiring links are a future feature.
+- Public and unlisted links stay stable until the clip is made private. Sharing again creates a new link; the old link stays revoked.
 
 **Download honesty.** Public clips are served **inline with no download button by default**. This is **not DRM** — a presigned GET is a working URL while valid, and even backend-proxied video can be saved by a viewer. The product states plainly that public media can be copied by anyone who can view it. In S3 mode, public playback uses short-lived presigned GET URLs with `Content-Disposition: inline`.
 

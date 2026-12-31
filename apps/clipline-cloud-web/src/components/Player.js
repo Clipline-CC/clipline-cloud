@@ -144,11 +144,13 @@ export function Player({ src, poster, durationMs, markers }) {
     window.clearTimeout(hideTimerRef.current);
     hideTimerRef.current = window.setTimeout(() => {
       const video = videoRef.current;
-      if (video && !video.paused && !video.ended) {
+      if (video && !video.paused && !video.ended && !scrubbingRef.current) {
         setChromeVisible(false);
       }
     }, IDLE_HIDE_MS);
   }
+
+  useEffect(() => () => window.clearTimeout(hideTimerRef.current), []);
 
   // Whenever playback pauses/ends, always show chrome and stop the idle timer.
   useEffect(() => {
@@ -333,7 +335,15 @@ export function Player({ src, poster, durationMs, markers }) {
       if (document.fullscreenElement) {
         await document.exitFullscreen();
       } else {
-        await rootRef.current?.requestFullscreen?.();
+        const player = rootRef.current;
+        const video = videoRef.current;
+        if (document.fullscreenEnabled && player?.requestFullscreen) {
+          await player.requestFullscreen();
+        } else if (video?.webkitEnterFullscreen) {
+          video.webkitEnterFullscreen();
+        } else {
+          setNote("Fullscreen unavailable");
+        }
       }
     } catch (error) {
       setNote(error?.message || "Fullscreen unavailable");
@@ -413,14 +423,31 @@ export function Player({ src, poster, durationMs, markers }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [duration, theater, playing]);
 
-  return html`<div class=${`player ${chromeVisible ? "" : "chrome-hidden"}`} ref=${rootRef}
-      onPointerMove=${wake} onPointerEnter=${wake}
-      onPointerLeave=${() => { const v = videoRef.current; if (v && !v.paused) setChromeVisible(false); }}
-      onFocusIn=${() => setChromeVisible(true)}>
+  function onVideoClick() {
+    if (rateOpen) {
+      setRateOpen(false);
+      wake();
+    } else if (!chromeVisible && window.matchMedia("(hover: none)").matches) {
+      wake();
+    } else {
+      togglePlay();
+    }
+  }
+
+  function onHover(event) {
+    if (event.pointerType !== "touch") wake();
+  }
+
+  return html`<div class=${`player ${chromeVisible || rateOpen ? "" : "chrome-hidden"}`} ref=${rootRef}
+      onPointerMove=${onHover} onPointerEnter=${onHover}
+      onPointerLeave=${(event) => {
+        if (event.pointerType !== "touch" && !videoRef.current?.paused) setChromeVisible(false);
+      }}
+      onFocusIn=${wake}>
     <video ref=${videoRef} class="player-video" src=${src} poster=${poster || undefined}
-      preload="metadata" playsinline onClick=${togglePlay}></video>
+      preload="metadata" playsinline onClick=${onVideoClick}></video>
     ${note && html`<div class="player-note">${note}</div>`}
-    <div class="player-overlay">
+    <div class="player-overlay" onPointerDown=${wake}>
       <div class="player-timeline" onPointerMove=${onTimelineHover} onPointerLeave=${onTimelineLeave}>
         <div class="player-buffered" style=${`width:${bufferedPct}%`}></div>
         <div class="player-progress" style=${`width:${percentFor(currentTime, duration)}%`}></div>
@@ -447,7 +474,7 @@ export function Player({ src, poster, durationMs, markers }) {
         <span class="player-time">${formatReadout(currentTime, duration)}</span>
         <div class="player-spacer"></div>
         <div class="player-speed-wrap">
-          <button type="button" class="player-btn player-speed" aria-haspopup="menu" aria-expanded=${rateOpen}
+          <button type="button" class="player-btn player-speed" aria-label=${`Playback speed: ${rate}×`} aria-haspopup="menu" aria-expanded=${rateOpen}
             onClick=${() => setRateOpen((open) => !open)}>${rate}×</button>
           ${rateOpen && html`<div class="player-speed-menu" role="menu">
             ${RATE_OPTIONS.map(

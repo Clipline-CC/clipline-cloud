@@ -22,6 +22,7 @@ export function TabBar({ active }) {
   const tabs = visibleTabs(user);
   return html`<nav class="tabbar" aria-label="Primary">
     ${tabs.map(([key, href, ic, label]) => html`
-      <a class=${key === active ? "tab-on" : ""} href=${href}>${icon(ic)}<span>${label}</span></a>`)}
+      <a class=${key === active ? "tab-on" : ""} href=${href} aria-current=${key === active ? "page" : undefined}>
+        ${icon(ic, { size: 21 })}<span>${label}</span></a>`)}
   </nav>`;
 }

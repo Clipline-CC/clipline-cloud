@@ -315,7 +315,7 @@ export function WatchPage({ route }) {
         <button type="button" class="btn btn-primary" disabled=${!shareLink} onClick=${copyShareLink}>
           ${icon("copy", { size: 14 })} Copy share link</button>
         <div class="watch-more">
-          <button type="button" class="btn" aria-haspopup="menu" aria-expanded=${moreOpen}
+          <button type="button" class="btn" aria-label="More clip actions" aria-haspopup="menu" aria-expanded=${moreOpen}
             onClick=${() => setMoreOpen((open) => !open)}>⋯</button>
           ${moreOpen &&
           html`<div class="menu" role="menu">
