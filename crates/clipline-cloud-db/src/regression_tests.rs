@@ -557,7 +557,6 @@ async fn promotion_after_admin_reset_revokes_it_and_after_purge_cannot_restore_u
                 .collect::<Vec<_>>(),
             [
                 ("avatar.png", None),
-                ("clip.mp4", None),
                 ("clip.mp4", Some("active")),
                 ("poster.jpg", None),
                 ("thumb.jpg", None)
@@ -567,34 +566,21 @@ async fn promotion_after_admin_reset_revokes_it_and_after_purge_cannot_restore_u
         assert_eq!(audit.action, "user.purged");
         assert_eq!(audit.actor_user_id.as_deref(), Some(actor.id.as_str()));
         assert_eq!(audit.target_id.as_deref(), Some(target.id.as_str()));
+        let abort = &items[1];
         repos
             .jobs
-            .finish_purge_cleanup(&items[0], Some(expires))
+            .finish_purge_cleanup(abort, Some(expires))
             .await
             .unwrap();
-        repos
-            .jobs
-            .finish_purge_cleanup(&items[1], None)
-            .await
-            .unwrap();
-        assert_eq!(
-            repos
-                .jobs
-                .due_purge_cleanup(now_utc(), 10)
-                .await
-                .unwrap()
-                .len(),
-            3
-        );
-        assert_eq!(
-            repos
-                .jobs
-                .due_purge_cleanup(expires, 10)
-                .await
-                .unwrap()
-                .len(),
-            4
-        );
+        let due = repos.jobs.due_purge_cleanup(now_utc(), 10).await.unwrap();
+        assert!(due.iter().all(|item| item.storage_key != "clip.mp4"));
+        let retry = repos.jobs.due_purge_cleanup(expires, 10).await.unwrap();
+        assert_eq!(retry.last().unwrap().upload_id.as_deref(), Some("active"));
+        repos.jobs.finish_purge_cleanup(abort, None).await.unwrap();
+        let due = repos.jobs.due_purge_cleanup(expires, 10).await.unwrap();
+        assert!(due
+            .iter()
+            .any(|item| item.storage_key == "clip.mp4" && item.upload_id.is_none()));
         assert!(!repos
             .update_user_if_current(&target, None, "admin", false, None)
             .await

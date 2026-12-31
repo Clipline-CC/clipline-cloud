@@ -2874,8 +2874,13 @@ impl JobRepository {
         Ok(db_fetch_all!(
             &self.database,
             PurgeCleanup,
-            "SELECT storage_key, NULLIF(upload_id, '') AS upload_id FROM purge_cleanup
-             WHERE next_run_at <= ? ORDER BY next_run_at, storage_key, purge_cleanup.upload_id LIMIT ?",
+            // An abort in backoff still blocks deletion: a racing completion can
+            // publish the object until every multipart ID for its key has settled.
+            "SELECT p.storage_key, NULLIF(p.upload_id, '') AS upload_id FROM purge_cleanup p
+             WHERE p.next_run_at <= ? AND (p.upload_id <> '' OR NOT EXISTS (
+                 SELECT 1 FROM purge_cleanup a WHERE a.storage_key = p.storage_key AND a.upload_id <> ''
+             ))
+             ORDER BY p.next_run_at, p.storage_key, p.upload_id LIMIT ?",
             [now, limit]
         )?)
     }

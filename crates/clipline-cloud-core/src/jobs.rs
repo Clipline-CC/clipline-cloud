@@ -1438,6 +1438,7 @@ impl JobRunner {
     ) -> Result<bool, JobRunnerError> {
         let jobs = &self.repositories.jobs;
         let items = jobs.due_purge_cleanup(now, CLEANUP_CLIP_BATCH_SIZE).await?;
+        let mut more = items.len() == CLEANUP_CLIP_BATCH_SIZE as usize;
         for item in &items {
             // A crash between storage and acknowledgement replays an idempotent operation.
             let result = match ObjectKey::parse(&item.storage_key) {
@@ -1455,8 +1456,10 @@ impl JobRunner {
                 }
             };
             jobs.finish_purge_cleanup(item, retry_at).await?;
+            // Acknowledging an abort can make the final object delete runnable.
+            more |= item.upload_id.is_some() && retry_at.is_none();
         }
-        Ok(items.len() == CLEANUP_CLIP_BATCH_SIZE as usize)
+        Ok(more)
     }
 
     async fn cleanup_deleted_clips(&self) -> Result<bool, JobRunnerError> {
@@ -3372,6 +3375,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn purge_waits_for_failed_abort_and_deletes_a_racing_completion() {
+        let (dir, repos) = sqlite_repositories().await;
+        let root = dir.path().join("storage");
+        let storage = Arc::new(LocalStorage::new(&root));
+        storage.probe().await.unwrap();
+        let admin = repos
+            .users
+            .create(&NewUser::new("admin", "hash", "admin"))
+            .await
+            .unwrap();
+        let user = repos
+            .users
+            .create(&NewUser::new("user", "hash", "user"))
+            .await
+            .unwrap();
+        let key = MediaObjectKeys::generate().unwrap().source;
+        let mut clip = NewClip::new(&user.id, "purged", "local");
+        clip.storage_key = Some(key.as_str().into());
+        let clip = repos.clips.create(&clip).await.unwrap();
+        let id = storage.create_multipart_upload(&key).await.unwrap();
+        let part = storage
+            .upload_part(&id, &key, 1, bytes::Bytes::from_static(b"video"))
+            .await
+            .unwrap();
+        let mut session = NewUploadSession::new(
+            &clip.id,
+            &user.id,
+            5,
+            key.as_str(),
+            now_utc() + ChronoDuration::hours(1),
+        );
+        session.storage_upload_id = Some(id.clone());
+        repos.upload_sessions.create(&session).await.unwrap();
+        let action = clipline_cloud_db::AdminAction {
+            actor: &admin,
+            target: &user,
+            owner_user_id: None,
+        };
+        assert!(repos
+            .purge_user_if_current(action, "192.0.2.1")
+            .await
+            .unwrap());
+
+        // A regular file in place of the upload directory makes abort fail even as root.
+        let path = root.join("tmp/uploads").join(&id);
+        let saved = root.join("saved-upload");
+        fs::rename(&path, &saved).await.unwrap();
+        fs::write(&path, b"blocked").await.unwrap();
+        let runner = JobRunner::new(repos.clone(), storage.clone(), JobRunnerConfig::default());
+        let now = now_utc();
+        assert!(!runner.cleanup_purged_storage(now).await.unwrap());
+        assert!(repos
+            .jobs
+            .due_purge_cleanup(now, 10)
+            .await
+            .unwrap()
+            .is_empty());
+
+        fs::remove_file(&path).await.unwrap();
+        fs::rename(saved, path).await.unwrap();
+        storage
+            .complete_multipart_upload(&id, &key, &[part.into()])
+            .await
+            .unwrap();
+        assert!(storage.object_exists(&key).await.unwrap());
+        let later = now + ChronoDuration::hours(1);
+        assert!(runner.cleanup_purged_storage(later).await.unwrap());
+        assert!(!runner.cleanup_purged_storage(later).await.unwrap());
+        assert!(!storage.object_exists(&key).await.unwrap());
+        assert!(repos
+            .jobs
+            .due_purge_cleanup(later, 10)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
     async fn purge_cleanup_survives_restart_and_retries_only_failed_objects() {
         let (dir, repos) = sqlite_repositories().await;
         let root = dir.path().join("storage");
@@ -3442,6 +3523,9 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+        // The abort has committed; only now may the source deletion run.
+        assert!(storage.object_exists(&keys.source).await.unwrap());
+        assert!(!runner.cleanup_purged_storage(now_utc()).await.unwrap());
         for key in [&keys.source, &keys.poster, &keys.thumbnail] {
             assert!(!storage.object_exists(key).await.unwrap());
         }
