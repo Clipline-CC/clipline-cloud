@@ -11,6 +11,8 @@ export function navigate(path) {
   lastNavigation = "push";
   window.history.pushState({}, "", path);
   emit();
+  // Start a new page at its heading; Back/Forward use their saved scroll position.
+  window.scrollTo(0, 0);
 }
 function emit() {
   const { pathname, search } = window.location;

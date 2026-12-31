@@ -62,8 +62,8 @@ export function TopBar({ active, route }) {
 
   const onSearch = (event) => {
     event.preventDefault();
-    const q = new FormData(event.target).get("q")?.toString() || "";
-    navigate(topBarSearchPath(route, q));
+    event.currentTarget.elements.q.blur();
+    navigate(topBarSearchPath(route, searchValue));
   };
 
   return html`<header class="topbar">
@@ -75,13 +75,14 @@ export function TopBar({ active, route }) {
       ${nav.map(([key, href, label]) => html`
         <a class=${key === active ? "topnav-on" : ""} href=${href}>${label}</a>`)}
     </nav>
-    <form class="topsearch" role="search" onSubmit=${onSearch}>
-      <input class="input" name="q" value=${searchValue} onInput=${(e) => setSearchValue(e.target.value)}
-        placeholder="Search clips, games, players…" aria-label="Search" />
+    <form class=${`topsearch ${route.surface === "search" ? "on-search" : ""}`} role="search" onSubmit=${onSearch}>
+      <input class="input" type="search" name="q" enterkeyhint="search" value=${searchValue}
+        onInput=${(e) => setSearchValue(e.target.value)} placeholder="Search clips, games, players…" aria-label="Search" />
+      <button type="submit" class="btn btn-primary" aria-label="Search clips">${icon("search")}</button>
     </form>
     ${user
       ? html`<div class="avatar-wrap" ref=${menuWrapRef}>
-          <button class="avatar-btn" aria-haspopup="menu" aria-expanded=${menuOpen}
+          <button class="avatar-btn" aria-label="Account menu" aria-haspopup="menu" aria-expanded=${menuOpen}
             onClick=${() => setMenuOpen(!menuOpen)}>
             <${UserAvatar} user=${user} size=${28} />
           </button>
