@@ -209,6 +209,8 @@ async fn process_s3_clip(
         .unwrap();
     let mut clip = NewClip::new(&user.id, "clip", "s3");
     clip.status = "processing".into();
+    clip.duration_ms = Some(1);
+    clip.width = Some(1);
     clip.file_size_bytes = Some(bytes.len() as i64);
     clip.checksum_sha256 = Some(format!("{:x}", Sha256::digest(&bytes)));
     clip.storage_key = Some(keys.source.as_str().into());
@@ -228,6 +230,11 @@ async fn process_s3_clip(
             ..Default::default()
         },
     );
+    assert!(runner.run_once().await.unwrap());
+    let validated = repositories.clips.get(&clip.id).await.unwrap().unwrap();
+    assert_eq!(validated.status, "ready");
+    assert_eq!(validated.width, Some(320));
+    assert_eq!(validated.duration_ms, Some(1_000));
     while runner.run_once().await.unwrap() {}
 
     let processed = repositories.clips.get(&clip.id).await.unwrap().unwrap();

@@ -1,6 +1,26 @@
 use chrono::{DateTime, Utc};
 use sqlx::{Postgres, QueryBuilder, Sqlite};
 
+// Decide from the row being written, never a snapshot taken before a concurrent revocation.
+macro_rules! update_visibility_sql {
+    ($returning:literal) => {
+        concat!(
+            "UPDATE clips
+             SET visibility = ?,
+                 public_share_id = CASE
+                     WHEN ? = 'private' THEN NULL
+                     WHEN visibility IN ('public', 'unlisted') AND public_share_id IS NOT NULL
+                         THEN public_share_id
+                     ELSE ?
+                 END,
+                 updated_at = ?
+             WHERE id = ? AND owner_user_id = ? AND status = 'ready' AND deleted_at IS NULL
+             RETURNING ",
+            $returning
+        )
+    };
+}
+
 mod password_attempts;
 mod transactions;
 pub use password_attempts::{PasswordAttemptAdmission, PASSWORD_ATTEMPT_MAX};
@@ -521,11 +541,49 @@ impl AppSettingsRepository {
 
     pub async fn set_owner_user_id(&self, owner_user_id: &str) -> DbResult<AppSettings> {
         self.ensure_default().await?;
-        db_execute!(
-            &self.database,
-            "UPDATE app_settings SET owner_user_id = ?, updated_at = ? WHERE id = 1",
-            [owner_user_id, now_utc()]
-        )?;
+        let now = now_utc();
+        match &self.database {
+            Database::Sqlite(pool) => {
+                let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+                let changed = sqlx::query(
+                    "UPDATE app_settings SET owner_user_id = ?, updated_at = ?
+                     WHERE id = 1 AND owner_user_id IS NOT ?",
+                )
+                .bind(owner_user_id)
+                .bind(now)
+                .bind(owner_user_id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+                if changed == 1 {
+                    sqlx::query("UPDATE reset_password_tokens SET used_at = ? WHERE user_id = ? AND used_at IS NULL")
+                        .bind(now).bind(owner_user_id).execute(&mut *tx).await?;
+                }
+                tx.commit().await?;
+            }
+            Database::Postgres(pool) => {
+                let mut tx = pool.begin().await?;
+                let changed = sqlx::query(
+                    "UPDATE app_settings SET owner_user_id = $1, updated_at = $2
+                     WHERE id = 1 AND owner_user_id IS DISTINCT FROM $1",
+                )
+                .bind(owner_user_id)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+                if changed == 1 {
+                    // Lock settings, user, then tokens in the same order as admin issuance.
+                    sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+                        .bind(owner_user_id)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                    sqlx::query("UPDATE reset_password_tokens SET used_at = $1 WHERE user_id = $2 AND used_at IS NULL")
+                        .bind(now).bind(owner_user_id).execute(&mut *tx).await?;
+                }
+                tx.commit().await?;
+            }
+        }
         self.get().await
     }
 
@@ -553,6 +611,28 @@ impl AppSettingsRepository {
         )?;
         Ok(())
     }
+}
+
+pub struct PurgedUserMedia {
+    pub uploads: Vec<PurgedUpload>,
+    pub clips: Vec<PurgedClip>,
+    pub avatar_key: Option<String>,
+}
+
+#[derive(sqlx::FromRow)]
+pub struct PurgedUpload {
+    pub id: String,
+    pub status: String,
+    pub storage_key: String,
+    pub storage_upload_id: Option<String>,
+}
+
+#[derive(sqlx::FromRow)]
+pub struct PurgedClip {
+    pub id: String,
+    pub storage_key: Option<String>,
+    pub poster_key: Option<String>,
+    pub thumbnail_key: Option<String>,
 }
 
 #[derive(Clone)]
@@ -678,29 +758,6 @@ impl UserRepository {
         )?)
     }
 
-    pub async fn update_profile(
-        &self,
-        id: &str,
-        display_name: Option<&str>,
-        role: &str,
-        is_disabled: bool,
-        storage_quota_bytes: Option<i64>,
-    ) -> DbResult<()> {
-        db_execute!(
-            &self.database,
-            "UPDATE users SET display_name = ?, role = ?, is_disabled = ?, storage_quota_bytes = ?, updated_at = ? WHERE id = ?",
-            [
-                display_name,
-                role,
-                is_disabled,
-                storage_quota_bytes,
-                now_utc(),
-                id,
-            ]
-        )?;
-        Ok(())
-    }
-
     pub async fn update_self_profile(
         &self,
         id: &str,
@@ -749,11 +806,6 @@ impl UserRepository {
             "UPDATE users SET last_login_at = ?, updated_at = ? WHERE id = ?",
             [now, now, id]
         )?;
-        Ok(())
-    }
-
-    pub async fn delete(&self, id: &str) -> DbResult<()> {
-        db_execute!(&self.database, "DELETE FROM users WHERE id = ?", [id])?;
         Ok(())
     }
 }
@@ -1740,16 +1792,25 @@ impl ClipRepository {
 
     pub async fn set_visibility(
         &self,
+        owner_user_id: &str,
         id: &str,
         visibility: &str,
-        public_share_id: Option<&str>,
-    ) -> DbResult<()> {
-        db_execute!(
+        generate_share_id: fn() -> String,
+    ) -> DbResult<Option<Clip>> {
+        let fresh_id = (visibility != "private").then(generate_share_id);
+        Ok(db_fetch_optional!(
             &self.database,
-            "UPDATE clips SET visibility = ?, public_share_id = ?, updated_at = ? WHERE id = ?",
-            [visibility, public_share_id, now_utc(), id]
-        )?;
-        Ok(())
+            Clip,
+            update_visibility_sql!("*"),
+            [
+                visibility,
+                visibility,
+                fresh_id,
+                now_utc(),
+                id,
+                owner_user_id
+            ]
+        )?)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1799,13 +1860,8 @@ impl ClipRepository {
         db_execute!(
             &self.database,
             "UPDATE clips
-             SET duration_ms = COALESCE(?, duration_ms),
-                 width = COALESCE(?, width),
-                 height = COALESCE(?, height),
-                 fps = COALESCE(?, fps),
-                 video_codec = COALESCE(?, video_codec),
-                 audio_codec = COALESCE(?, audio_codec),
-                 updated_at = ?
+             SET duration_ms = ?, width = ?, height = ?, fps = ?,
+                 video_codec = ?, audio_codec = ?, updated_at = ?
              WHERE id = ? AND deleted_at IS NULL AND status <> 'deleted'",
             [
                 duration_ms,
@@ -3316,9 +3372,37 @@ impl ResetPasswordTokenRepository {
     }
 
     pub async fn create(&self, new: &NewResetPasswordToken) -> DbResult<ResetPasswordToken> {
+        self.issue(new, None).await?;
+        Ok(self.get(&new.id).await?.ok_or(sqlx::Error::RowNotFound)?)
+    }
+
+    pub async fn create_if_current(
+        &self,
+        new: &NewResetPasswordToken,
+        target: &User,
+        owner_user_id: Option<&str>,
+    ) -> DbResult<bool> {
+        if new.user_id != target.id {
+            return Ok(false);
+        }
+        self.issue(new, Some((target, owner_user_id))).await
+    }
+
+    async fn issue(
+        &self,
+        new: &NewResetPasswordToken,
+        authorization: Option<(&User, Option<&str>)>,
+    ) -> DbResult<bool> {
         match &self.database {
             Database::Sqlite(pool) => {
                 let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+                if let Some((target, owner)) = authorization {
+                    if !transactions::admin_target_current_sqlite(&mut transaction, target, owner)
+                        .await?
+                    {
+                        return Ok(false);
+                    }
+                }
                 sqlx::query("UPDATE reset_password_tokens SET used_at = COALESCE(used_at, ?) WHERE user_id = ?")
                     .bind(new.created_at).bind(&new.user_id).execute(&mut *transaction).await?;
                 sqlx::query("INSERT INTO reset_password_tokens (id, user_id, token_hash, created_at, expires_at, used_at) VALUES (?, ?, ?, ?, ?, ?)")
@@ -3327,10 +3411,18 @@ impl ResetPasswordTokenRepository {
             }
             Database::Postgres(pool) => {
                 let mut transaction = pool.begin().await?;
-                sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
-                    .bind(&new.user_id)
-                    .fetch_one(&mut *transaction)
-                    .await?;
+                if let Some((target, owner)) = authorization {
+                    if !transactions::lock_admin_target_postgres(&mut transaction, target, owner)
+                        .await?
+                    {
+                        return Ok(false);
+                    }
+                } else {
+                    sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+                        .bind(&new.user_id)
+                        .fetch_one(&mut *transaction)
+                        .await?;
+                }
                 sqlx::query("UPDATE reset_password_tokens SET used_at = COALESCE(used_at, $1) WHERE user_id = $2")
                     .bind(new.created_at).bind(&new.user_id).execute(&mut *transaction).await?;
                 sqlx::query("INSERT INTO reset_password_tokens (id, user_id, token_hash, created_at, expires_at, used_at) VALUES ($1, $2, $3, $4, $5, $6)")
@@ -3338,8 +3430,7 @@ impl ResetPasswordTokenRepository {
                 transaction.commit().await?;
             }
         }
-
-        Ok(self.get(&new.id).await?.ok_or(sqlx::Error::RowNotFound)?)
+        Ok(true)
     }
 
     pub async fn get(&self, id: &str) -> DbResult<Option<ResetPasswordToken>> {

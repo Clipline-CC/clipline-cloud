@@ -106,6 +106,22 @@ pub enum JobRunnerError {
     Validation(String),
 }
 
+pub fn check_vod_policy(
+    allow_vod_uploads: bool,
+    vod_threshold_minutes: i64,
+    duration_ms: Option<i64>,
+) -> Result<(), &'static str> {
+    if allow_vod_uploads {
+        return Ok(());
+    }
+    let duration_ms =
+        duration_ms.ok_or("duration_ms is required when full-length VOD uploads are disabled")?;
+    if duration_ms >= vod_threshold_minutes.saturating_mul(60_000) {
+        return Err("full-length VOD uploads are disabled for this instance");
+    }
+    Ok(())
+}
+
 pub async fn enqueue_validate_object(
     repositories: &Repositories,
     clip_id: impl Into<String>,
@@ -380,13 +396,17 @@ impl JobRunner {
                         error,
                         JobRunnerError::Validation(_)
                             | JobRunnerError::InvalidJob(_)
-                            | JobRunnerError::MediaProcessing(
-                                MediaProcessingError::Validation(_)
-                                    | MediaProcessingError::Json(_)
+                            | JobRunnerError::MediaProcessing(MediaProcessingError::Validation(_))
+                    )
+                    || (job.kind != VALIDATE_OBJECT_KIND
+                        && matches!(
+                            error,
+                            JobRunnerError::MediaProcessing(
+                                MediaProcessingError::Json(_)
                                     | MediaProcessingError::ProcessFailed { .. }
                                     | MediaProcessingError::Timeout { .. }
                             )
-                    )
+                        ))
                 {
                     self.handle_dead_job(&job, attempts, &error_message).await?;
                 } else {
@@ -621,40 +641,43 @@ impl JobRunner {
             )));
         }
 
-        if clip.storage_backend == "s3" {
-            if let Some(expected_checksum) = clip.checksum_sha256.as_deref() {
-                let actual_checksum = match self
-                    .media_processor
-                    .source_checksum(&self.storage, &key)
-                    .await
-                {
-                    Ok(checksum) => checksum,
-                    // Exhausted scratch space must not fail validation: a dead
-                    // validation job deletes the uploaded source.
-                    Err(error) => {
-                        warn!(event = "jobs.source_staging_failed", clip_id = %clip.id, error = %error);
-                        sha256_object_hex(&self.storage, &key).await?
-                    }
-                };
-                if actual_checksum != expected_checksum {
-                    self.media_processor.evict_source(&key).await;
-                    self.reject_uploaded_object(&clip, "uploaded object SHA-256 mismatch")
-                        .await?;
-                    return Err(JobRunnerError::Validation(
-                        "object SHA-256 mismatch".to_string(),
-                    ));
-                }
+        let probe = match self
+            .media_processor
+            .probe_upload(
+                &self.storage,
+                &key,
+                metadata,
+                clip.checksum_sha256.as_deref(),
+            )
+            .await
+        {
+            Ok(probe) => probe,
+            Err(MediaProcessingError::Validation(reason)) => {
+                self.media_processor.evict_source(&key).await;
+                self.reject_uploaded_object(&clip, &reason).await?;
+                return Err(JobRunnerError::Validation(reason));
             }
+            Err(error) => return Err(error.into()),
+        };
+        let settings = self.repositories.settings.get().await?;
+        if let Err(reason) = check_vod_policy(
+            settings.allow_vod_uploads,
+            settings.vod_threshold_minutes,
+            probe.duration_ms,
+        ) {
+            self.media_processor.evict_source(&key).await;
+            self.reject_uploaded_object(&clip, reason).await?;
+            return Err(JobRunnerError::Validation(reason.into()));
         }
+        self.update_probe_metadata(&clip, probe).await?;
 
-        // A share can be unfurled as soon as mark_ready commits. When optimizing,
-        // extract just the poster from the source the encoder can reuse. Otherwise
-        // finish the normal combined probe/thumbnail/poster pass here.
+        // A share can be unfurled as soon as mark_ready commits. An encoder
+        // will reuse the staged source and refresh both images after activation.
         let optimizing = self.config.video_optimization.enabled;
         let preview = if optimizing {
             self.write_poster(&clip).await
         } else {
-            self.write_artifacts(&clip).await
+            self.write_artifacts(&clip).await.map(|_| ())
         };
         if let Err(error) = &preview {
             // A failed preview must not turn a validated upload into a dead job
@@ -714,10 +737,16 @@ impl JobRunner {
         let Some(clip) = self.load_ready_clip(job, REFRESH_ARTIFACTS_KIND).await? else {
             return Ok(());
         };
-        self.write_artifacts(&clip).await
+        if let Some(metadata) = self.write_artifacts(&clip).await? {
+            self.update_probe_metadata(&clip, metadata).await?;
+        }
+        Ok(())
     }
 
-    async fn write_artifacts(&self, clip: &Clip) -> Result<(), JobRunnerError> {
+    async fn write_artifacts(
+        &self,
+        clip: &Clip,
+    ) -> Result<Option<ValidatedMediaMetadata>, JobRunnerError> {
         let source_key = clip_source_key(clip)?;
         let keys = media_keys_for_clip(&source_key)?;
         let thumbnail = clip
@@ -751,15 +780,14 @@ impl JobRunner {
         {
             delete_if_present(&self.storage, &thumbnail).await?;
             delete_if_present(&self.storage, &poster).await?;
-            return Ok(());
+            return Ok(None);
         }
         let metadata = processing_result?;
-        self.update_probe_metadata(clip, metadata).await?;
         self.repositories
             .clips
             .set_media_artifact_keys(&clip.id, Some(poster.as_str()), Some(thumbnail.as_str()))
             .await?;
-        Ok(())
+        Ok(Some(metadata))
     }
 
     async fn probe_metadata(&self, job: &Job) -> Result<(), JobRunnerError> {
@@ -2127,49 +2155,210 @@ mod tests {
         assert!(next_cycle.next_run_at >= now_utc() + ChronoDuration::minutes(29));
     }
 
+    async fn queue_upload(
+        repositories: &Repositories,
+        storage: &LocalStorage,
+        source: &std::path::Path,
+    ) -> (Clip, Job, MediaObjectKeys) {
+        let keys = MediaObjectKeys::generate().unwrap();
+        storage
+            .put_file(&keys.source, source, PutObjectMetadata::new("video/mp4"))
+            .await
+            .unwrap();
+        let user = repositories
+            .users
+            .create(&NewUser::new("uploader", "hash", "user"))
+            .await
+            .unwrap();
+        let mut clip = NewClip::new(&user.id, "upload", "local");
+        clip.status = "processing".into();
+        clip.file_size_bytes = Some(fs::metadata(source).await.unwrap().len() as i64);
+        clip.storage_key = Some(keys.source.as_str().into());
+        clip.duration_ms = Some(1);
+        clip.audio_codec = Some("aac".into());
+        let clip = repositories.clips.create(&clip).await.unwrap();
+        let job = enqueue_validate_object(repositories, &clip.id)
+            .await
+            .unwrap();
+        (clip, job, keys)
+    }
+
+    #[tokio::test]
+    async fn invalid_bytes_wrong_container_and_audio_only_fail_before_publication() {
+        let fixtures = tempfile::tempdir().unwrap();
+        let invalid = fixtures.path().join("invalid.mp4");
+        fs::write(&invalid, b"not a movie").await.unwrap();
+        let matroska = fixtures.path().join("video.mkv");
+        write_test_video(&matroska, false).await;
+        let audio = fixtures.path().join("audio.mp4");
+        assert!(tokio::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", "anullsrc", "-t", "0.1", "-c:a", "aac"])
+            .arg(&audio)
+            .status()
+            .await
+            .unwrap()
+            .success());
+
+        for source in [&invalid, &matroska, &audio] {
+            for enabled in [false, true] {
+                let (dir, repositories) = sqlite_repositories().await;
+                let storage = Arc::new(LocalStorage::new(dir.path().join("storage")));
+                let (clip, job, keys) = queue_upload(&repositories, &storage, source).await;
+                let runner = optimization_runner(
+                    &repositories,
+                    storage.clone(),
+                    VideoOptimizationConfig {
+                        enabled,
+                        ..Default::default()
+                    },
+                );
+                assert!(runner.run_once().await.unwrap());
+                let job = repositories.jobs.get(&job.id).await.unwrap().unwrap();
+                assert_eq!(job.status, "dead", "{source:?}: {:?}", job.last_error);
+                assert_eq!(
+                    repositories
+                        .clips
+                        .get(&clip.id)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .status,
+                    "failed"
+                );
+                assert!(!storage.object_exists(&keys.source).await.unwrap());
+                assert!(repositories
+                    .jobs
+                    .list_due(now_utc(), 10)
+                    .await
+                    .unwrap()
+                    .is_empty());
+                assert_eq!(
+                    repositories
+                        .clips
+                        .active_storage_bytes_for_owner(&clip.owner_user_id)
+                        .await
+                        .unwrap(),
+                    0
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worker_uses_current_vod_policy_and_probed_duration_instead_of_client_claims() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixtures = tempfile::tempdir().unwrap();
+        let source = fixtures.path().join("video.mp4");
+        write_test_video(&source, true).await;
+        for (enabled, allow, duration, expected_ms, ready) in [
+            (false, false, "59.999", Some(59_999), true),
+            (true, false, "60.000", None, false),
+            (false, false, "60.001", None, false),
+            (true, false, "N/A", None, false),
+            (false, true, "N/A", None, true),
+            (true, true, "90", Some(90_000), true),
+        ] {
+            let (dir, repositories) = sqlite_repositories().await;
+            let storage = Arc::new(LocalStorage::new(dir.path().join("storage")));
+            let (clip, job, keys) = queue_upload(&repositories, &storage, &source).await;
+            repositories
+                .settings
+                .update(&clipline_cloud_db::UpdateAppSettings {
+                    allow_vod_uploads: Some(allow),
+                    vod_threshold_minutes: Some(1),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+
+            // Make duration edge cases deterministic without depending on muxer rounding.
+            let probe = dir.path().join("ffprobe");
+            let output = serde_json::json!({
+                "format": {"format_name": "mov,mp4,m4a,3gp,3g2,mj2", "duration": duration},
+                "streams": [{"codec_type": "video", "codec_name": "h264", "width": 320, "height": 180}]
+            });
+            fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o711))
+                .await
+                .unwrap();
+            fs::write(&probe, format!("#!/bin/sh\nprintf '%s' '{output}'\n"))
+                .await
+                .unwrap();
+            fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755))
+                .await
+                .unwrap();
+            let mut config = JobRunnerConfig::default();
+            config.video_optimization.enabled = enabled;
+            config.media_processing.ffprobe_bin = probe.to_str().unwrap().into();
+            let runner = JobRunner::new(repositories.clone(), storage.clone(), config);
+            assert!(runner.run_once().await.unwrap());
+            let job = repositories.jobs.get(&job.id).await.unwrap().unwrap();
+            let clip = repositories.clips.get(&clip.id).await.unwrap().unwrap();
+            assert_eq!(storage.object_exists(&keys.source).await.unwrap(), ready);
+            if ready {
+                assert_eq!(job.status, "succeeded");
+                assert_eq!(clip.status, "ready");
+                assert_eq!(clip.duration_ms, expected_ms);
+                assert_eq!(clip.audio_codec, None);
+            } else {
+                assert_eq!(job.status, "dead");
+                assert!(job.last_error.unwrap().contains("VOD"));
+                assert_eq!(clip.status, "failed");
+                assert!(repositories
+                    .jobs
+                    .list_due(now_utc(), 10)
+                    .await
+                    .unwrap()
+                    .is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unavailable_probe_retries_without_deleting_or_publishing_the_upload() {
+        let (dir, repositories) = sqlite_repositories().await;
+        let storage = Arc::new(LocalStorage::new(dir.path().join("storage")));
+        let source = dir.path().join("video.mp4");
+        write_test_video(&source, true).await;
+        let (clip, job, keys) = queue_upload(&repositories, &storage, &source).await;
+        let mut config = JobRunnerConfig {
+            retry_base_delay: Duration::ZERO,
+            retry_max_delay: Duration::ZERO,
+            ..Default::default()
+        };
+        for (attempt, program) in [
+            dir.path().join("missing-ffprobe").display().to_string(),
+            // ffmpeg exits unsuccessfully on ffprobe-only flags, without a media verdict.
+            "ffmpeg".to_string(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            config.media_processing.ffprobe_bin = program;
+            let runner = JobRunner::new(repositories.clone(), storage.clone(), config.clone());
+            assert!(runner.run_once().await.unwrap());
+            let job = repositories.jobs.get(&job.id).await.unwrap().unwrap();
+            assert_eq!(job.status, "pending");
+            assert_eq!(job.attempts, attempt as i64 + 1);
+            let pending = repositories.clips.get(&clip.id).await.unwrap().unwrap();
+            assert_eq!(pending.status, "processing");
+            assert_eq!(pending.duration_ms, clip.duration_ms);
+            assert!(storage.object_exists(&keys.source).await.unwrap());
+        }
+    }
+
     #[tokio::test]
     async fn failed_preview_keeps_validated_source_ready_and_schedules_refresh() {
         let (temp_dir, repositories) = sqlite_repositories().await;
         let storage = Arc::new(LocalStorage::new(temp_dir.path().join("storage")));
-        storage.probe().await.expect("probe");
-        let user = repositories
-            .users
-            .create(&NewUser::new("admin", "hash", "admin"))
-            .await
-            .expect("user");
-        let keys = MediaObjectKeys::generate().expect("keys");
-        let bytes = bytes::Bytes::from_static(b"ready-object");
-        storage
-            .put_object(
-                &keys.source,
-                bytes.clone(),
-                PutObjectMetadata::new("video/mp4"),
-            )
-            .await
-            .expect("put object");
-        let mut clip = NewClip::new(&user.id, "ready clip", "local");
-        clip.status = "processing".to_string();
-        clip.file_size_bytes = Some(bytes.len() as i64);
-        clip.storage_key = Some(keys.source.as_str().to_string());
-        let clip = repositories.clips.create(&clip).await.expect("clip");
-        let job = enqueue_validate_object(&repositories, &clip.id)
-            .await
-            .expect("enqueue");
-
-        let runner = JobRunner::new(
-            repositories.clone(),
-            storage,
-            JobRunnerConfig {
-                runner_id: "test-runner".to_string(),
-                poll_interval: Duration::from_millis(10),
-                concurrency: 4,
-                lock_timeout: Duration::from_secs(60),
-                retry_base_delay: Duration::from_millis(1),
-                retry_max_delay: Duration::from_millis(10),
-                video_optimization: VideoOptimizationConfig::default(),
-                media_processing: crate::media_processing::MediaProcessingConfig::default(),
-            },
-        );
+        let source = temp_dir.path().join("video.mp4");
+        write_test_video(&source, true).await;
+        let (clip, job, _) = queue_upload(&repositories, &storage, &source).await;
+        let mut config = JobRunnerConfig::default();
+        config.media_processing.ffmpeg_bin =
+            temp_dir.path().join("missing-ffmpeg").display().to_string();
+        let runner = JobRunner::new(repositories.clone(), storage, config);
         assert!(runner.run_once().await.expect("run once"));
 
         let clip = repositories
@@ -2179,6 +2368,8 @@ mod tests {
             .expect("get clip")
             .expect("clip exists");
         assert_eq!(clip.status, "ready");
+        assert_eq!(clip.width, Some(320));
+        assert!(clip.duration_ms.unwrap() > 1);
         let job = repositories
             .jobs
             .get(&job.id)
@@ -2209,7 +2400,7 @@ mod tests {
             .await
             .unwrap();
         let source = temp_dir.path().join("source.mp4");
-        write_test_mp4(&source, true).await;
+        write_test_video(&source, true).await;
         for (visibility, enabled) in [("unlisted", false), ("public", true)] {
             let keys = MediaObjectKeys::generate().unwrap();
             storage
@@ -2393,7 +2584,7 @@ mod tests {
         )
     }
 
-    async fn write_test_mp4(path: &std::path::Path, faststart: bool) {
+    async fn write_test_video(path: &std::path::Path, faststart: bool) {
         let mut command = tokio::process::Command::new("ffmpeg");
         command.args([
             "-v",
@@ -2428,7 +2619,7 @@ mod tests {
             .await
             .expect("user");
         let source = temp_dir.path().join("source.mp4");
-        write_test_mp4(&source, false).await;
+        write_test_video(&source, false).await;
         let source_size = fs::metadata(&source).await.unwrap().len() as i64;
         let keys = MediaObjectKeys::generate().expect("keys");
         storage
@@ -2491,7 +2682,7 @@ mod tests {
                 .await
                 .expect("user");
             let source = temp_dir.path().join("source.mp4");
-            write_test_mp4(&source, faststart).await;
+            write_test_video(&source, faststart).await;
             let source_size = fs::metadata(&source).await.unwrap().len();
             let keys = MediaObjectKeys::generate().expect("keys");
             storage

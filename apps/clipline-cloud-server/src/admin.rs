@@ -1,3 +1,9 @@
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
 use axum::{
     body::Body,
     extract::{Extension, Path, Query, State},
@@ -175,11 +181,6 @@ struct SteamGridDbSearchQuery {
 #[derive(Debug, Deserialize)]
 struct SteamGridDbArtworkQuery {
     kind: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct SteamGridDbArtworkPreviewQuery {
-    url: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -366,6 +367,76 @@ async fn search_steamgriddb_games(
     ))
 }
 
+// One authenticated list request serves the picker and its concurrent thumbnail requests.
+struct PreviewListing {
+    game_id: i64,
+    kind: steamgriddb::ArtworkKind,
+    created: Instant,
+    candidates: tokio::sync::OnceCell<Vec<steamgriddb::ArtworkResult>>,
+}
+
+impl PreviewListing {
+    async fn artwork(&self, state: &AppState) -> Result<&[steamgriddb::ArtworkResult], ApiError> {
+        let results = self
+            .candidates
+            .get_or_try_init(|| steamgriddb::list_artwork(&state.config, self.game_id, self.kind))
+            .await?;
+        Ok(results)
+    }
+}
+
+fn preview_listing(
+    listings: &mut VecDeque<Arc<PreviewListing>>,
+    game_id: i64,
+    kind: steamgriddb::ArtworkKind,
+) -> Arc<PreviewListing> {
+    const MAX_LISTINGS: usize = 64;
+    const TTL: Duration = Duration::from_secs(60);
+    while listings
+        .front()
+        .is_some_and(|entry| entry.created.elapsed() >= TTL)
+    {
+        listings.pop_front();
+    }
+    if let Some(entry) = listings
+        .iter()
+        .find(|entry| entry.game_id == game_id && entry.kind == kind)
+    {
+        return Arc::clone(entry);
+    }
+    if listings.len() == MAX_LISTINGS {
+        listings.pop_front();
+    }
+    let entry = Arc::new(PreviewListing {
+        game_id,
+        kind,
+        created: Instant::now(),
+        candidates: tokio::sync::OnceCell::new(),
+    });
+    listings.push_back(Arc::clone(&entry));
+    entry
+}
+
+fn cached_preview_listing(game_id: i64, kind: steamgriddb::ArtworkKind) -> Arc<PreviewListing> {
+    static LISTINGS: Mutex<VecDeque<Arc<PreviewListing>>> = Mutex::new(VecDeque::new());
+    preview_listing(
+        &mut LISTINGS.lock().expect("preview listings lock"),
+        game_id,
+        kind,
+    )
+}
+
+fn selected_artwork(
+    candidates: &[steamgriddb::ArtworkResult],
+    kind: steamgriddb::ArtworkKind,
+    id: i64,
+) -> Result<&steamgriddb::ArtworkResult, ApiError> {
+    candidates
+        .iter()
+        .find(|asset| asset.id == id && asset.kind == kind.as_str())
+        .ok_or_else(|| ApiError::not_found("SteamGridDB artwork not found"))
+}
+
 async fn steamgriddb_artwork(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -375,15 +446,16 @@ async fn steamgriddb_artwork(
     let _auth = auth::require_admin(&state, &headers).await?;
     let kind = query.kind.parse()?;
     Ok(Json(
-        steamgriddb::list_artwork(&state.config, game_id, kind)
+        cached_preview_listing(game_id, kind)
+            .artwork(&state)
             .await?
-            .into_iter()
+            .iter()
             .map(|artwork| SteamGridDbArtworkResponse {
-                preview_url: steamgriddb_artwork_preview_url(game_id, &artwork),
+                preview_url: steamgriddb_artwork_preview_url(game_id, artwork),
                 id: artwork.id,
-                kind: artwork.kind,
+                kind: artwork.kind.clone(),
                 score: artwork.score,
-                style: artwork.style,
+                style: artwork.style.clone(),
             })
             .collect(),
     ))
@@ -391,12 +463,8 @@ async fn steamgriddb_artwork(
 
 fn steamgriddb_artwork_preview_url(game_id: i64, artwork: &steamgriddb::ArtworkResult) -> String {
     format!(
-        "/api/v1/admin/game-categories/steamgriddb/games/{game_id}/artwork/{}/{}/preview?{}",
-        artwork.kind,
-        artwork.id,
-        url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("url", &artwork.thumb)
-            .finish()
+        "/api/v1/admin/game-categories/steamgriddb/games/{game_id}/artwork/{}/{}/preview",
+        artwork.kind, artwork.id
     )
 }
 
@@ -404,17 +472,18 @@ async fn steamgriddb_artwork_preview(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((game_id, kind, artwork_id)): Path<(i64, String, i64)>,
-    Query(query): Query<SteamGridDbArtworkPreviewQuery>,
 ) -> Result<Response, ApiError> {
     let _auth = auth::require_admin(&state, &headers).await?;
-    let _: steamgriddb::ArtworkKind = kind.parse()?;
+    let kind = kind.parse()?;
     if game_id <= 0 || artwork_id <= 0 {
         return Err(ApiError::bad_request(
             "SteamGridDB game and artwork ids must be positive",
         ));
     }
+    let listing = cached_preview_listing(game_id, kind);
+    let artwork = selected_artwork(listing.artwork(&state).await?, kind, artwork_id)?;
     steamgriddb_image_response(
-        steamgriddb::fetch_image(&query.url).await?,
+        steamgriddb::fetch_image(&artwork.thumb).await?,
         "private, max-age=3600",
     )
 }
@@ -713,10 +782,11 @@ fn steamgriddb_image_response(
     image: steamgriddb::ImageAsset,
     cache_control: &'static str,
 ) -> Result<Response, ApiError> {
-    let content_type = HeaderValue::from_str(&image.content_type)
-        .map_err(|_| ApiError::bad_gateway("SteamGridDB returned an invalid content type"))?;
     Response::builder()
-        .header(header::CONTENT_TYPE, content_type)
+        .header(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static(image.content_type),
+        )
         .header(header::CACHE_CONTROL, cache_control)
         .body(Body::from(image.bytes))
         .map_err(|_| ApiError::internal("SteamGridDB artwork response could not be created"))
@@ -1436,7 +1506,7 @@ mod tests {
     }
 
     #[test]
-    fn steamgriddb_preview_uses_the_listed_thumbnail_without_another_lookup() {
+    fn steamgriddb_preview_only_exposes_ids_and_selects_the_listed_thumbnail() {
         let artwork = steamgriddb::ArtworkResult {
             id: 42,
             kind: "grid".to_string(),
@@ -1446,15 +1516,48 @@ mod tests {
             thumb: "https://cdn2.steamgriddb.com/thumb/grid.png?size=small".to_string(),
         };
         let preview_url = steamgriddb_artwork_preview_url(7, &artwork);
-        let parsed =
-            url::Url::parse(&format!("https://clipline.test{preview_url}")).expect("preview URL");
         assert_eq!(
-            parsed
-                .query_pairs()
-                .find(|(name, _)| name == "url")
-                .map(|(_, value)| value.into_owned()),
-            Some(artwork.thumb)
+            preview_url,
+            "/api/v1/admin/game-categories/steamgriddb/games/7/artwork/grid/42/preview"
         );
+        let mut listings = VecDeque::new();
+        let grid = steamgriddb::ArtworkKind::Grid;
+        preview_listing(&mut listings, 7, grid)
+            .candidates
+            .set(vec![
+                steamgriddb::ArtworkResult {
+                    id: 41,
+                    thumb: "other".into(),
+                    ..artwork.clone()
+                },
+                artwork,
+            ])
+            .expect("seed listed candidates");
+        assert!(preview_listing(&mut listings, 8, grid)
+            .candidates
+            .get()
+            .is_none());
+        assert!(
+            preview_listing(&mut listings, 7, steamgriddb::ArtworkKind::Hero)
+                .candidates
+                .get()
+                .is_none()
+        );
+        let listing = preview_listing(&mut listings, 7, grid);
+        let candidates = listing.candidates.get().expect("reuse game 7 grids");
+        assert_eq!(
+            selected_artwork(candidates, grid, 42).unwrap().thumb,
+            "https://cdn2.steamgriddb.com/thumb/grid.png?size=small"
+        );
+        for (kind, id) in [
+            (steamgriddb::ArtworkKind::Grid, 43),
+            (steamgriddb::ArtworkKind::Hero, 42),
+        ] {
+            assert_eq!(
+                selected_artwork(candidates, kind, id).unwrap_err().status(),
+                StatusCode::NOT_FOUND
+            );
+        }
     }
 
     #[test]

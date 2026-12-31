@@ -373,6 +373,195 @@ async fn identities_and_search_share_unicode_case_folding() {
 }
 
 #[tokio::test]
+async fn admin_reset_and_purge_reject_a_target_promoted_after_authorization() {
+    let (_directory, databases) = backends().await;
+    for database in databases {
+        let repos = Repositories::new(database);
+        let target = repos
+            .users
+            .create(&NewUser::new("target", "hash", "user"))
+            .await
+            .unwrap();
+        let owner = repos.settings.get().await.unwrap().owner_user_id;
+        let clip = repos
+            .clips
+            .create(&NewClip::new(&target.id, "retained", "local"))
+            .await
+            .unwrap();
+        assert!(repos
+            .update_user_if_current(&target, None, "admin", false, None)
+            .await
+            .unwrap());
+
+        let expires = now_utc() + Duration::hours(1);
+        let valid = repos
+            .reset_password_tokens
+            .create(&NewResetPasswordToken::new(&target.id, "valid", expires))
+            .await
+            .unwrap();
+        let stale = NewResetPasswordToken::new(&target.id, "stale", expires);
+        assert!(!repos
+            .reset_password_tokens
+            .create_if_current(&stale, &target, owner.as_deref())
+            .await
+            .unwrap());
+        assert!(repos
+            .purge_user_if_current(&target, owner.as_deref())
+            .await
+            .unwrap()
+            .is_none());
+
+        let promoted = repos.users.get(&target.id).await.unwrap().unwrap();
+        assert_eq!(promoted.role, "admin");
+        assert!(!promoted.is_disabled);
+        assert!(repos.clips.get(&clip.id).await.unwrap().is_some());
+        assert!(repos
+            .reset_password_tokens
+            .get(&stale.id)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(repos
+            .redeem_reset_password_token(&valid.id, &target.id, "new", now_utc())
+            .await
+            .unwrap());
+    }
+}
+
+#[tokio::test]
+async fn promotion_after_admin_reset_revokes_it_and_after_purge_cannot_restore_user() {
+    let (_directory, databases) = backends().await;
+    for database in databases {
+        let repos = Repositories::new(database);
+        let owner = repos.settings.get().await.unwrap().owner_user_id;
+        let target = repos
+            .users
+            .create(&NewUser::new("reset-first", "hash", "user"))
+            .await
+            .unwrap();
+        let expires = now_utc() + Duration::hours(1);
+        let token = NewResetPasswordToken::new(&target.id, "reset", expires);
+        assert!(repos
+            .reset_password_tokens
+            .create_if_current(&token, &target, owner.as_deref())
+            .await
+            .unwrap());
+        assert!(repos
+            .update_user_if_current(&target, None, "admin", false, None)
+            .await
+            .unwrap());
+        assert!(!repos
+            .redeem_reset_password_token(&token.id, &target.id, "new", now_utc())
+            .await
+            .unwrap());
+
+        let target = repos
+            .users
+            .create(&NewUser::new("purge-first", "hash", "user"))
+            .await
+            .unwrap();
+        let mut clip = NewClip::new(&target.id, "removed", "local");
+        clip.storage_key = Some("clip.mp4".into());
+        let clip = repos.clips.create(&clip).await.unwrap();
+        let upload = repos
+            .upload_sessions
+            .create(&NewUploadSession::new(
+                &clip.id, &target.id, 10, "part", expires,
+            ))
+            .await
+            .unwrap();
+        let media = repos
+            .purge_user_if_current(&target, owner.as_deref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(media.clips[0].storage_key.as_deref(), Some("clip.mp4"));
+        assert_eq!(media.uploads[0].storage_key, "part");
+        assert!(!repos
+            .update_user_if_current(&target, None, "admin", false, None)
+            .await
+            .unwrap());
+        assert!(repos.users.get(&target.id).await.unwrap().is_none());
+        assert!(repos.clips.get(&clip.id).await.unwrap().is_none());
+        assert!(repos
+            .upload_sessions
+            .get(&upload.id)
+            .await
+            .unwrap()
+            .is_none());
+    }
+}
+
+#[tokio::test]
+async fn owner_transfer_invalidates_admin_authorization_without_a_role_change() {
+    let (_directory, databases) = backends().await;
+    for database in databases {
+        let repos = Repositories::new(database);
+        let actor = repos
+            .users
+            .create(&NewUser::new("actor", "hash", "admin"))
+            .await
+            .unwrap();
+        let target = repos
+            .users
+            .create(&NewUser::new("target", "hash", "admin"))
+            .await
+            .unwrap();
+        repos.settings.set_owner_user_id(&actor.id).await.unwrap();
+        let owner = Some(actor.id.as_str());
+        let expires = now_utc() + Duration::hours(1);
+        let prior = NewResetPasswordToken::new(&target.id, "prior", expires);
+        assert!(repos
+            .reset_password_tokens
+            .create_if_current(&prior, &target, owner)
+            .await
+            .unwrap());
+        repos.settings.set_owner_user_id(&target.id).await.unwrap();
+        assert!(!repos
+            .redeem_reset_password_token(&prior.id, &target.id, "new", now_utc())
+            .await
+            .unwrap());
+        let token = NewResetPasswordToken::new(&target.id, "stale", expires);
+        assert!(!repos
+            .reset_password_tokens
+            .create_if_current(&token, &target, owner)
+            .await
+            .unwrap());
+        assert!(repos
+            .purge_user_if_current(&target, owner)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(repos
+            .reset_password_tokens
+            .get(&token.id)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(
+            !repos
+                .users
+                .get(&target.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_disabled
+        );
+        let current = Some(target.id.as_str());
+        assert!(repos
+            .reset_password_tokens
+            .create_if_current(&token, &target, current)
+            .await
+            .unwrap());
+        repos.settings.set_owner_user_id(&target.id).await.unwrap();
+        assert!(repos
+            .redeem_reset_password_token(&token.id, &target.id, "new", now_utc())
+            .await
+            .unwrap());
+    }
+}
+
+#[tokio::test]
 async fn resets_invites_and_stale_edits_cannot_restore_old_authority() {
     let (_directory, databases) = backends().await;
     for database in databases {

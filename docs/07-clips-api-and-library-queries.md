@@ -61,9 +61,10 @@ and timestamp comparisons dialect-clean (SQLite/Postgres parity — relevant to 
 
 ### Visibility mutation (§16, §15)
 
-`POST /clips/{id}/visibility` flips `private` ↔ `public` (and `unlisted`, which behaves like
-`public` in v1). Activating `public` mints a random `public_share_id` (doc 08); reverting to private
-is what makes the public page 404 for anonymous users (doc 08). Record the change in the audit log.
+`POST /clips/{id}/visibility` and `POST /clips/bulk-visibility` use the same sharing rules.
+Switching between `public` and `unlisted` preserves the link; only public clips appear in discovery.
+Choosing `private` revokes the link and clears `public_share_id` and `public_url`. Sharing again
+creates a new link. Visibility changes are recorded in the audit log.
 
 ### Delete (§13, §16)
 

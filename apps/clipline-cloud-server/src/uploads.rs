@@ -13,7 +13,7 @@ use clipline_cloud_api_types::{
     DirectPartUploadUrlResponse, DirectUploadHeader, PartUploadResponse, StatusResponse,
     UploadProgressResponse,
 };
-use clipline_cloud_core::jobs::VALIDATE_OBJECT_KIND;
+use clipline_cloud_core::jobs::{check_vod_policy, VALIDATE_OBJECT_KIND};
 use clipline_cloud_db::{
     now_utc, AbortUploadOutcome, Clip, FinalizeUploadOutcome, NewClip, NewClipMarker,
     NewGameCategory, NewJob, NewUploadPart, NewUploadSession, UploadPart, UploadSession,
@@ -1276,10 +1276,6 @@ async fn enforce_upload_policy(
     request: &CreateUploadRequest,
 ) -> Result<(), ApiError> {
     let settings = state.repositories.settings.get().await?;
-    if settings.allow_vod_uploads {
-        return Ok(());
-    }
-
     enforce_vod_policy(
         settings.allow_vod_uploads,
         settings.vod_threshold_minutes,
@@ -1292,25 +1288,8 @@ fn enforce_vod_policy(
     vod_threshold_minutes: i64,
     duration_ms: Option<i64>,
 ) -> Result<(), ApiError> {
-    if allow_vod_uploads {
-        return Ok(());
-    }
-
-    let threshold_ms = vod_threshold_minutes
-        .saturating_mul(60)
-        .saturating_mul(1000);
-    let Some(duration_ms) = duration_ms else {
-        return Err(ApiError::bad_request(
-            "duration_ms is required when full-length VOD uploads are disabled",
-        ));
-    };
-    if duration_ms >= threshold_ms {
-        return Err(ApiError::bad_request(
-            "full-length VOD uploads are disabled for this instance",
-        ));
-    }
-
-    Ok(())
+    check_vod_policy(allow_vod_uploads, vod_threshold_minutes, duration_ms)
+        .map_err(ApiError::bad_request)
 }
 
 fn ensure_direct_s3_uploads(config: &Config) -> Result<(), ApiError> {

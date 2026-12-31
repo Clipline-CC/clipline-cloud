@@ -28,9 +28,9 @@ use clipline_cloud_api_types::{
     StatusResponse, UserResponse,
 };
 use clipline_cloud_db::{
-    now_utc, AppSettings, Clip, DeviceToken, NewAuditLogEntry, NewDeviceToken, NewInvitationToken,
-    NewResetPasswordToken, NewSession, NewUser, PasswordAttemptAdmission, Repositories, Session,
-    UploadSession, User,
+    now_utc, AppSettings, DeviceToken, NewAuditLogEntry, NewDeviceToken, NewInvitationToken,
+    NewResetPasswordToken, NewSession, NewUser, PasswordAttemptAdmission, PurgedClip, PurgedUpload,
+    Repositories, Session, User,
 };
 use clipline_cloud_storage::{ObjectKey, ObjectMetadata, PutObjectMetadata, StorageError};
 use cookie::{Cookie, SameSite};
@@ -349,14 +349,7 @@ fn login_username_key(username: &str) -> String {
 }
 
 fn login_source_key(source: &str) -> String {
-    let normalized = match source.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V6(ip)) => {
-            std::net::Ipv6Addr::from(u128::from(ip) & (!0u128 << 64)).to_string()
-        }
-        Ok(ip) => ip.to_string(),
-        Err(_) => hash_token(source),
-    };
-    format!("source:{normalized}")
+    format!("source:{}", crate::limits::source_key(source))
 }
 
 fn new_login_bucket(now: Instant) -> LoginBucket {
@@ -675,20 +668,28 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<Res
     let auth = authenticate(&state, &headers).await?;
     require_csrf_for_cookie(&state, &headers, &auth)?;
 
-    if let AuthKind::Cookie { token_hash } = &auth.kind {
-        state
-            .repositories
-            .sessions
-            .revoke_by_token_hash(token_hash)
-            .await?;
-    }
-
     let mut response = Json(StatusResponse::ok()).into_response();
-    response.headers_mut().insert(
-        header::SET_COOKIE,
-        HeaderValue::from_str(&clear_session_cookie(should_secure_cookie(&state.config)))
-            .expect("valid cookie"),
-    );
+    match auth.kind {
+        AuthKind::Cookie { token_hash } => {
+            state
+                .repositories
+                .sessions
+                .revoke_by_token_hash(&token_hash)
+                .await?;
+            response.headers_mut().insert(
+                header::SET_COOKIE,
+                HeaderValue::from_str(&clear_session_cookie(should_secure_cookie(&state.config)))
+                    .expect("valid cookie"),
+            );
+        }
+        AuthKind::Bearer { device_token_id } => {
+            state
+                .repositories
+                .device_tokens
+                .revoke_for_user(&auth.user.id, &device_token_id)
+                .await?;
+        }
+    }
     Ok(response)
 }
 
@@ -699,7 +700,7 @@ async fn me(
     let auth = authenticate(&state, &headers).await?;
     let csrf_token = match &auth.kind {
         AuthKind::Cookie { token_hash } => Some(state.auth.csrf_token(token_hash)),
-        AuthKind::Bearer => None,
+        AuthKind::Bearer { .. } => None,
     };
 
     Ok(Json(MeResponse {
@@ -837,7 +838,7 @@ async fn list_sessions(
     let auth = require_auth(&state, &headers).await?;
     let current_token_hash = match &auth.kind {
         AuthKind::Cookie { token_hash } => Some(token_hash.as_str()),
-        AuthKind::Bearer => None,
+        AuthKind::Bearer { .. } => None,
     };
     let sessions = state
         .repositories
@@ -1296,9 +1297,12 @@ async fn update_me_avatar(
     if bytes.len() > MAX_AVATAR_BYTES {
         return Err(ApiError::payload_too_large("avatar image is too large"));
     }
-    let content_type = avatar_content_type(&headers)?;
-    let extension = avatar_extension(content_type)
-        .ok_or_else(|| ApiError::bad_request("avatar must be a PNG, JPEG, WebP, or GIF image"))?;
+    let declared = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    let (content_type, extension) = crate::raster::validate(declared, &bytes)
+        .map_err(|reason| ApiError::bad_request(format!("invalid avatar: {reason}")))?;
     let avatar_key = ObjectKey::parse(format!(
         "objects/avatars/{}/avatar.{extension}",
         auth.user.id
@@ -1465,7 +1469,26 @@ async fn purge_user(
     let settings = state.repositories.settings.get().await?;
     enforce_user_purge_policy(&auth.user, &existing, &settings)?;
 
-    purge_user_account(&state, &existing).await?;
+    let Some(media) = state
+        .repositories
+        .purge_user_if_current(&existing, settings.owner_user_id.as_deref())
+        .await?
+    else {
+        return Err(ApiError::conflict(
+            "user or owner changed while deleting the account; reload and retry",
+        ));
+    };
+    for session in media.uploads {
+        abort_upload_session_storage(&state, &session).await;
+    }
+    for clip in media.clips {
+        delete_clip_media_best_effort(&state, &clip).await;
+    }
+    if let Some(avatar_key) = media.avatar_key.as_deref() {
+        if let Ok(key) = ObjectKey::parse(avatar_key) {
+            let _ = state.storage.delete_object(&key).await;
+        }
+    }
     if let Err(error) = audit_with_ip(
         &state.repositories,
         Some(client_ip.as_str()),
@@ -1486,93 +1509,7 @@ async fn purge_user(
     Ok(Json(StatusResponse::ok()))
 }
 
-async fn purge_user_account(state: &AppState, user: &User) -> Result<(), ApiError> {
-    state
-        .repositories
-        .users
-        .update_profile(
-            &user.id,
-            user.display_name.as_deref(),
-            &user.role,
-            true,
-            user.storage_quota_bytes,
-        )
-        .await?;
-    revoke_user_auth(&state.repositories, &user.id).await?;
-    state
-        .repositories
-        .sessions
-        .delete_for_user(&user.id)
-        .await?;
-    state
-        .repositories
-        .device_tokens
-        .delete_for_user(&user.id)
-        .await?;
-
-    let upload_sessions = state
-        .repositories
-        .upload_sessions
-        .list_for_user(&user.id)
-        .await?;
-    for session in upload_sessions {
-        abort_upload_session_storage(state, &session).await;
-        if let Err(error) = state
-            .repositories
-            .upload_parts
-            .delete_for_session(&session.id)
-            .await
-        {
-            warn!(
-                event = "user.purge_upload_parts_failed",
-                user_id = %user.id,
-                session_id = %session.id,
-                error = %error,
-            );
-        }
-    }
-    state
-        .repositories
-        .upload_sessions
-        .delete_for_user(&user.id)
-        .await?;
-
-    let clips = state
-        .repositories
-        .clips
-        .list_all_for_owner(&user.id)
-        .await?;
-    for clip in clips {
-        state.repositories.jobs.delete_for_clip(&clip.id).await?;
-        state.repositories.clips.delete(&clip.id).await?;
-        delete_clip_media_best_effort(state, &clip).await;
-    }
-    if let Some(avatar_key) = user.avatar_key.as_deref() {
-        if let Ok(key) = ObjectKey::parse(avatar_key) {
-            let _ = state.storage.delete_object(&key).await;
-        }
-    }
-    state
-        .repositories
-        .clip_comments
-        .delete_for_user(&user.id)
-        .await?;
-    state
-        .repositories
-        .reset_password_tokens
-        .delete_for_user(&user.id)
-        .await?;
-    state
-        .repositories
-        .invitation_tokens
-        .clear_created_by(&user.id)
-        .await?;
-    state.repositories.audit_log.clear_actor(&user.id).await?;
-    state.repositories.users.delete(&user.id).await?;
-    Ok(())
-}
-
-async fn abort_upload_session_storage(state: &AppState, session: &UploadSession) {
+async fn abort_upload_session_storage(state: &AppState, session: &PurgedUpload) {
     if session.status == "completed" {
         return;
     }
@@ -1603,7 +1540,7 @@ async fn abort_upload_session_storage(state: &AppState, session: &UploadSession)
     }
 }
 
-async fn delete_clip_media_best_effort(state: &AppState, clip: &Clip) {
+async fn delete_clip_media_best_effort(state: &AppState, clip: &PurgedClip) {
     for key in [
         clip.storage_key.as_deref(),
         clip.poster_key.as_deref(),
@@ -1631,15 +1568,6 @@ async fn delete_clip_media_best_effort(state: &AppState, clip: &Clip) {
             }
         }
     }
-}
-
-async fn revoke_user_auth(repositories: &Repositories, user_id: &str) -> Result<(), ApiError> {
-    repositories.sessions.revoke_for_user(user_id).await?;
-    repositories
-        .device_tokens
-        .revoke_all_for_user(user_id)
-        .await?;
-    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -1698,7 +1626,22 @@ async fn reset_password(
         ));
     }
 
-    let (raw_token, expires_at) = create_reset_token(&state, &id).await?;
+    let raw_token = generate_prefixed_token("clp_rst_");
+    let expires_at = now_utc() + ChronoDuration::hours(RESET_TOKEN_TTL_HOURS);
+    if !state
+        .repositories
+        .reset_password_tokens
+        .create_if_current(
+            &NewResetPasswordToken::new(&id, hash_token(&raw_token), expires_at),
+            &target_user,
+            settings.owner_user_id.as_deref(),
+        )
+        .await?
+    {
+        return Err(ApiError::conflict(
+            "user or owner changed while issuing a reset link; reload and retry",
+        ));
+    }
     audit_with_ip(
         &state.repositories,
         Some(client_ip.as_str()),
@@ -1748,24 +1691,6 @@ async fn create_invite_setup_link(
             expires_at,
         },
     })
-}
-
-async fn create_reset_token(
-    state: &AppState,
-    user_id: &str,
-) -> Result<(String, DateTime<Utc>), ApiError> {
-    let raw_token = generate_prefixed_token("clp_rst_");
-    let expires_at = now_utc() + ChronoDuration::hours(RESET_TOKEN_TTL_HOURS);
-    state
-        .repositories
-        .reset_password_tokens
-        .create(&NewResetPasswordToken::new(
-            user_id,
-            hash_token(&raw_token),
-            expires_at,
-        ))
-        .await?;
-    Ok((raw_token, expires_at))
 }
 
 async fn rollback_invitation_token(state: &AppState, token_id: &str) {
@@ -2014,14 +1939,14 @@ pub(crate) struct AuthenticatedUser {
 #[derive(Debug, Clone)]
 enum AuthKind {
     Cookie { token_hash: String },
-    Bearer,
+    Bearer { device_token_id: String },
 }
 
 impl AuthKind {
     fn name(&self) -> &'static str {
         match self {
             Self::Cookie { .. } => "cookie",
-            Self::Bearer => "bearer",
+            Self::Bearer { .. } => "bearer",
         }
     }
 }
@@ -2093,7 +2018,9 @@ async fn authenticate(
         }
         return Ok(AuthenticatedUser {
             user,
-            kind: AuthKind::Bearer,
+            kind: AuthKind::Bearer {
+                device_token_id: device_token.id,
+            },
         });
     }
 
@@ -2399,37 +2326,6 @@ fn normalized_bio(value: Option<String>) -> Result<Option<String>, ApiError> {
         )));
     }
     Ok(Some(value))
-}
-
-fn avatar_content_type(headers: &HeaderMap) -> Result<&'static str, ApiError> {
-    let value = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default()
-        .split(';')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    match value.as_str() {
-        "image/png" => Ok("image/png"),
-        "image/jpeg" | "image/jpg" => Ok("image/jpeg"),
-        "image/webp" => Ok("image/webp"),
-        "image/gif" => Ok("image/gif"),
-        _ => Err(ApiError::bad_request(
-            "avatar must be a PNG, JPEG, WebP, or GIF image",
-        )),
-    }
-}
-
-fn avatar_extension(content_type: &str) -> Option<&'static str> {
-    match content_type {
-        "image/png" => Some("png"),
-        "image/jpeg" => Some("jpg"),
-        "image/webp" => Some("webp"),
-        "image/gif" => Some("gif"),
-        _ => None,
-    }
 }
 
 fn avatar_not_modified_response(metadata: &ObjectMetadata) -> Response {
@@ -3293,6 +3189,12 @@ mod tests {
 
         assert!(runtime.login_allowed("fresh-user", "203.0.113.10").is_err());
         assert!(runtime.login_allowed("fresh-user", "203.0.113.11").is_ok());
+        assert!(runtime
+            .login_allowed("fresh-user", "::ffff:203.0.113.10")
+            .is_err());
+        assert!(runtime
+            .login_allowed("fresh-user", "::ffff:203.0.113.11")
+            .is_ok());
     }
 
     #[test]
@@ -3583,6 +3485,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admin_purge_protects_self_owner_and_other_admins_but_allows_ordinary_users() {
+        let app = test_app().await;
+        let owner = insert_user_with_role(&app.state, "owner", "admin").await;
+        let actor = insert_user_with_role(&app.state, "actor", "admin").await;
+        let peer = insert_user_with_role(&app.state, "peer", "admin").await;
+        let ordinary = insert_user(&app.state, "ordinary").await;
+        app.state
+            .repositories
+            .settings
+            .set_owner_user_id(&owner.id)
+            .await
+            .unwrap();
+        set_user_password(&app.state, &actor.id, "actor-password").await;
+        let (headers, _) = cookie_auth_headers(&app.state, &actor.id).await;
+        let purge = |id: &str| {
+            purge_user(
+                State(app.state.clone()),
+                Extension(ClientIp("192.0.2.1".to_string())),
+                headers.clone(),
+                Path(id.to_owned()),
+                Json(ResetPasswordRequest {
+                    reauth_password: "actor-password".to_string(),
+                }),
+            )
+        };
+        for protected in [&owner, &actor, &peer] {
+            assert_eq!(
+                error_status(purge(&protected.id).await),
+                StatusCode::FORBIDDEN
+            );
+            let retained = app
+                .state
+                .repositories
+                .users
+                .get(&protected.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!retained.is_disabled);
+        }
+        let _ = purge(&ordinary.id).await.unwrap();
+        assert!(app
+            .state
+            .repositories
+            .users
+            .get(&ordinary.id)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
     async fn owner_can_purge_user_and_owned_clips() {
         let app = test_app().await;
         let owner = insert_user_with_role(&app.state, "owner", "admin").await;
@@ -3730,6 +3684,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mismatched_avatar_upload_cannot_overwrite_an_existing_image() {
+        let app = test_app().await;
+        let user = insert_user(&app.state, "avatar-upload").await;
+        let mut headers = auth_headers(&app.state, &user.id).await;
+        headers.insert(header::CONTENT_TYPE, "image/jpeg".parse().unwrap());
+        let original = Bytes::from_static(include_bytes!("share-fallback.jpg"));
+        let upload = |bytes| {
+            update_me_avatar(
+                State(app.state.clone()),
+                Extension(ClientIp("192.0.2.1".to_string())),
+                headers.clone(),
+                bytes,
+            )
+        };
+        let Json(profile) = upload(original.clone()).await.expect("upload JPEG");
+        assert!(profile.avatar_url.is_some());
+        for body in [&b"<svg/>"[..], b"<html>", b"GIF89a"] {
+            assert_eq!(
+                error_status(upload(Bytes::from_static(body)).await),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        let response = get_me_avatar(State(app.state.clone()), headers)
+            .await
+            .expect("original avatar");
+        let body = axum::body::to_bytes(response.into_body(), MAX_AVATAR_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(body, original);
+    }
+
+    #[tokio::test]
     async fn get_me_avatar_returns_current_user_avatar() {
         let app = test_app().await;
         let user = insert_user(&app.state, "avatar").await;
@@ -3784,6 +3770,45 @@ mod tests {
         let status = error_status(get_me_avatar(State(app.state.clone()), headers).await);
 
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn logout_revokes_only_the_presented_credential() {
+        let app = test_app().await;
+        let state = &app.state;
+        let user = insert_user(state, "logout").await;
+        let bearer = auth_headers(state, &user.id).await;
+        let other = auth_headers(state, &user.id).await;
+        let (cookie, _) = cookie_auth_headers(state, &user.id).await;
+        let mut both = cookie.clone();
+        both.extend(bearer.clone());
+
+        let response = logout(State(state.clone()), both).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+        assert_eq!(
+            error_status(me(State(state.clone()), bearer).await),
+            StatusCode::UNAUTHORIZED
+        );
+        let mut missing_csrf = cookie.clone();
+        missing_csrf.remove(CSRF_HEADER);
+        assert_eq!(
+            error_status(logout(State(state.clone()), missing_csrf).await),
+            StatusCode::FORBIDDEN
+        );
+        let response = logout(State(state.clone()), cookie.clone()).await.unwrap();
+        assert!(response.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=0"));
+        assert_eq!(
+            error_status(me(State(state.clone()), cookie).await),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            me(State(state.clone()), other).await.unwrap().0.user.id,
+            user.id
+        );
     }
 
     #[tokio::test]

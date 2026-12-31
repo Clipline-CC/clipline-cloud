@@ -68,6 +68,16 @@ network" confirmation (the *client* enforces this — doc 10; the *server* must 
 discovery + device-token endpoints). Device tokens carry `name`, `last_used_at`, optional
 `expires_at`, and are revocable from the web UI.
 
+`POST /api/v1/auth/logout` revokes only the credential used to authenticate the request.
+With a browser cookie, send the CSRF token and origin as usual; the server also clears the cookie.
+With `Authorization: Bearer …`, the server revokes that device token, even if a cookie is present.
+Other devices and browser sessions stay signed in. Newly issued device tokens have no scheduled
+expiry. Revoke a lost device from the account page rather than just deleting its local credentials.
+
+API responses default to `Cache-Control: no-store` and vary by cookie and authorization, including
+public clip and comment JSON with viewer-specific permissions. Public media and artwork retain
+their own cache policies.
+
 ### Discovery endpoint (§16) — called by the desktop app before login
 
 ```
@@ -121,6 +131,8 @@ POST   /api/v1/me/change-password
 `POST /api/v1/users/{id}/reset-password` returns both the raw reset token and a browser-ready
 `/reset-password?token=...` URL. The web UI shows the reset URL with a copy action so owners and
 admins can create password setup links for users. Only the owner can reset an admin account.
+If a user's privileges change during reset or purge, reload the user and check their current
+role before retrying. Promoting a user invalidates outstanding reset links.
 
 ### First-run owner creation (§21)
 

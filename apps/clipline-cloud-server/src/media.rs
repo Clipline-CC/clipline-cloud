@@ -465,10 +465,8 @@ async fn serve_public_game_category_artwork(
     }
     .ok_or_else(|| ApiError::not_found("game category artwork not found"))?;
     let image = load_cached_game_category_artwork(state, id, slot, artwork_id, url).await?;
-    let content_type = HeaderValue::from_str(&image.content_type)
-        .map_err(|_| ApiError::bad_gateway("SteamGridDB returned an invalid content type"))?;
     Response::builder()
-        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_TYPE, image.content_type)
         .header(header::CACHE_CONTROL, "public, max-age=86400")
         .body(Body::from(image.bytes))
         .map_err(|_| ApiError::internal("game category artwork response could not be created"))
@@ -549,10 +547,7 @@ async fn load_cached_game_category_artwork(
     let key = game_category_artwork_key(category_id, slot, artwork_id)?;
     match state.storage.get_object(&key, None).await {
         Ok(object) => {
-            return Ok(steamgriddb::ImageAsset {
-                bytes: object.bytes,
-                content_type: object.metadata.content_type,
-            });
+            return steamgriddb::ImageAsset::validated(object.bytes, &object.metadata.content_type);
         }
         Err(StorageError::NotFound(_)) => {}
         Err(error) => warn!(
@@ -569,7 +564,7 @@ async fn load_cached_game_category_artwork(
         .put_object(
             &key,
             image.bytes.clone(),
-            PutObjectMetadata::new(&image.content_type),
+            PutObjectMetadata::new(image.content_type),
         )
         .await
     {
@@ -926,16 +921,11 @@ async fn record_public_view(
     Extension(client_ip): Extension<ClientIp>,
     Path(share_id): Path<String>,
 ) -> Result<Json<PublicViewResponse>, ApiError> {
-    let source = match client_ip.as_str().parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V6(ip)) => {
-            std::net::Ipv6Addr::from(u128::from(ip) & (!0u128 << 64)).to_string()
-        }
-        _ => client_ip.as_str().to_string(),
-    };
+    let source = crate::limits::source_key(client_ip.as_str());
     crate::limits::check("views-source", &source, 60, Duration::from_secs(60))?;
     crate::limits::check("views-global", "all", 2000, Duration::from_secs(60))?;
     let clip = load_public_clip(&state, &share_id).await?;
-    if !public_view_allowed(client_ip.as_str(), &clip.id) {
+    if !public_view_allowed(&source, &clip.id) {
         return Err(ApiError::too_many_requests_after(
             "too many view events",
             PUBLIC_VIEW_DEBOUNCE,
@@ -949,9 +939,9 @@ async fn record_public_view(
     Ok(Json(PublicViewResponse { view_count }))
 }
 
-fn public_view_allowed(client_ip: &str, clip_id: &str) -> bool {
+fn public_view_allowed(source: &str, clip_id: &str) -> bool {
     let now = Instant::now();
-    let key = format!("{client_ip}:{clip_id}");
+    let key = format!("{source}:{clip_id}");
     let mut limiter = PUBLIC_VIEW_LIMITER
         .lock()
         .expect("public view limiter lock");

@@ -55,6 +55,9 @@ uploads (doc 05 create is idempotent on `(owner, client_clip_id)`). Uploads are 
 
 Store the device token in the OS credential store; never persist the password. All API calls send
 `Authorization: Bearer clp_dev_...` over HTTPS.
+To disconnect, send `POST /api/v1/auth/logout` with that bearer token before deleting the local
+copy. A successful response revokes that device only. If the server is unreachable, the token
+remains active until revoked from the web account page.
 
 ## Implementation checklist
 

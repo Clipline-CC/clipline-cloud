@@ -1295,7 +1295,6 @@ mod tests {
         let storage_key = format!("objects/media/{test_id}/original.mp4");
         let poster_key = format!("objects/media/{test_id}/poster.jpg");
         let thumbnail_key = format!("objects/media/{test_id}/thumb_320.jpg");
-        let public_share_id = format!("c_{test_id}");
         let reset_token_hash = format!("reset-token-hash-{test_id}");
         let invitation_token_hash = format!("invite-token-hash-{test_id}");
 
@@ -1542,11 +1541,12 @@ mod tests {
         assert_eq!(clip.height, Some(1080));
         assert_eq!(clip.video_codec.as_deref(), Some("h264"));
         assert_eq!(clip.thumbnail_key.as_deref(), Some(thumbnail_key.as_str()));
-        repos
+        assert!(repos
             .clips
-            .set_visibility(&clip.id, "public", Some(&public_share_id))
+            .set_visibility(&user.id, &clip.id, "public", new_ulid)
             .await
-            .expect("set visibility");
+            .expect("reject non-ready clip")
+            .is_none());
         repos
             .clips
             .update_status(&clip.id, "uploading")
@@ -1663,6 +1663,14 @@ mod tests {
                 .status,
             "ready"
         );
+        let shared = repos
+            .clips
+            .set_visibility(&user.id, &clip.id, "public", new_ulid)
+            .await
+            .expect("set visibility")
+            .expect("ready clip");
+        assert_eq!(shared.visibility, "public");
+        assert!(shared.public_share_id.is_some());
         let restored_upload = repos
             .upload_sessions
             .get(&upload_session.id)
@@ -2933,32 +2941,40 @@ mod tests {
             .expect("create user");
         let mut first = NewClip::new(&user.id, "first", "local");
         first.status = "ready".to_string();
+        first.visibility = "unlisted".into();
+        first.public_share_id = Some(format!("c_{test_id}a"));
         let first = repos.clips.create(&first).await.expect("first clip");
         let mut second = NewClip::new(&user.id, "second", "local");
         second.status = "ready".to_string();
+        second.public_share_id = Some(format!("c_{test_id}b"));
         let second = repos.clips.create(&second).await.expect("second clip");
 
-        let updates = vec![
-            BulkVisibilityUpdate {
-                clip_id: first.id.clone(),
-                public_share_id: Some(format!("c_{test_id}a")),
-            },
-            BulkVisibilityUpdate {
-                clip_id: second.id.clone(),
-                public_share_id: Some(format!("c_{test_id}b")),
-            },
-        ];
-        let affected = repos
+        let updates = repos
             .bulk_set_visibility_with_audit(
                 &user.id,
-                &updates,
+                vec![first.id.clone(), second.id.clone()],
                 "public",
+                new_ulid,
                 Some(&user.id),
                 Some("127.0.0.1"),
             )
             .await
-            .expect("bulk visibility");
-        assert_eq!(affected, 2);
+            .expect("bulk visibility")
+            .expect("owned clips");
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[0].public_share_id, first.public_share_id);
+        assert_ne!(updates[1].public_share_id, second.public_share_id);
+        let fresh_id = updates[1].public_share_id.as_deref().expect("new share ID");
+        assert_eq!(
+            repos
+                .clips
+                .get_by_public_share_id(fresh_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            second.id
+        );
         assert_eq!(
             repos
                 .clips

@@ -9,9 +9,7 @@ use clipline_cloud_api_types::{
     ClipDetailResponse, ClipListResponse, ClipMarkerResponse, ClipSummaryResponse, StatusResponse,
     UpdateVisibilityRequest,
 };
-use clipline_cloud_db::{
-    BulkVisibilityUpdate, Clip, ClipCursor, ClipListParams, ClipMarker, ClipSort,
-};
+use clipline_cloud_db::{Clip, ClipCursor, ClipListParams, ClipMarker, ClipSort};
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
@@ -517,28 +515,12 @@ async fn update_visibility(
     let auth = auth::require_auth(&state, &headers).await?;
     auth::require_csrf_for_cookie(&state, &headers, &auth)?;
     let visibility = validate_visibility(request.visibility)?;
-    let Some(clip) = state
+    let clip = state
         .repositories
         .clips
-        .get_owned_ready(&auth.user.id, &id)
+        .set_visibility(&auth.user.id, &id, &visibility, generate_public_share_id)
         .await?
-    else {
-        return Err(ApiError::not_found("clip not found"));
-    };
-
-    let public_share_id = match visibility.as_str() {
-        "private" => clip.public_share_id.clone(),
-        "public" | "unlisted" => clip
-            .public_share_id
-            .clone()
-            .or_else(|| Some(generate_public_share_id())),
-        _ => unreachable!("validated visibility"),
-    };
-    state
-        .repositories
-        .clips
-        .set_visibility(&clip.id, &visibility, public_share_id.as_deref())
-        .await?;
+        .ok_or_else(|| ApiError::not_found("clip not found"))?;
     auth::audit_with_ip(
         &state.repositories,
         Some(client_ip.as_str()),
@@ -550,12 +532,6 @@ async fn update_visibility(
     )
     .await?;
 
-    let clip = state
-        .repositories
-        .clips
-        .get_owned_ready(&auth.user.id, &id)
-        .await?
-        .ok_or_else(|| ApiError::conflict("clip was deleted before the update completed"))?;
     Ok(Json(detail_response(&state, &headers, clip).await?))
 }
 
@@ -569,34 +545,18 @@ async fn bulk_update_visibility(
     auth::require_csrf_for_cookie(&state, &headers, &auth)?;
     let visibility = validate_visibility(request.visibility)?;
     let ids = normalize_bulk_ids(request.ids)?;
-    let clips = load_bulk_clips(&state, &auth.user.id, &ids, true).await?;
-    let updates = clips
-        .into_iter()
-        .map(|clip| {
-            let public_share_id = match visibility.as_str() {
-                "private" => clip.public_share_id.clone(),
-                "public" | "unlisted" => clip
-                    .public_share_id
-                    .clone()
-                    .or_else(|| Some(generate_public_share_id())),
-                _ => unreachable!("validated visibility"),
-            };
-            BulkVisibilityUpdate {
-                clip_id: clip.id,
-                public_share_id,
-            }
-        })
-        .collect::<Vec<_>>();
-    let affected = state
+    let updates = state
         .repositories
         .bulk_set_visibility_with_audit(
             &auth.user.id,
-            &updates,
+            ids,
             &visibility,
+            generate_public_share_id,
             Some(&auth.user.id),
             Some(client_ip.as_str()),
         )
-        .await?;
+        .await?
+        .ok_or_else(|| ApiError::not_found("one or more clips were not found"))?;
 
     let public_base = state.request_public_url(&headers);
     let clips = updates
@@ -604,15 +564,16 @@ async fn bulk_update_visibility(
         .map(|update| BulkVisibilityClipResponse {
             id: update.clip_id,
             visibility: visibility.clone(),
-            public_url: update.public_share_id.as_ref().map(|share_id| {
-                crate::config::join_public_path(&public_base, &format!("c/{share_id}"))
-            }),
+            public_url: update
+                .public_share_id
+                .as_deref()
+                .map(|id| public_url(&public_base, id)),
             public_share_id: update.public_share_id,
         })
-        .collect();
+        .collect::<Vec<_>>();
     Ok(Json(BulkVisibilityResponse {
         status: "ok",
-        affected,
+        affected: clips.len(),
         clips,
     }))
 }
@@ -648,6 +609,7 @@ fn clip_summary_response(
     let game_category_id = game_category_id(clip.game_name.as_deref(), display_names);
     let game_icon_url = game_icon_url(clip.game_name.as_deref(), display_names);
     let game_video_art_url = game_video_art_url(clip.game_name.as_deref(), display_names);
+    let share_id = active_share_id(&clip.visibility, clip.public_share_id);
     ClipSummaryResponse {
         id: clip.id,
         client_clip_id: clip.client_clip_id,
@@ -669,10 +631,7 @@ fn clip_summary_response(
         fps: clip.fps,
         visibility: clip.visibility,
         status: clip.status,
-        public_url: clip
-            .public_share_id
-            .as_deref()
-            .and_then(|share_id| public_url(public_base, share_id)),
+        public_url: share_id.as_deref().map(|id| public_url(public_base, id)),
         view_count: clip.view_count,
         created_at: crate::wire_time::to_wire(clip.created_at),
         updated_at: crate::wire_time::to_wire(clip.updated_at),
@@ -685,10 +644,8 @@ fn clip_detail_response(
     public_base: &url::Url,
     display_names: &HashMap<String, crate::ResolvedGameCategory>,
 ) -> ClipDetailResponse {
-    let public_url = clip
-        .public_share_id
-        .as_deref()
-        .and_then(|share_id| public_url(public_base, share_id));
+    let share_id = active_share_id(&clip.visibility, clip.public_share_id);
+    let public_url = share_id.as_deref().map(|id| public_url(public_base, id));
     let game_display_name = game_display_name(clip.game_name.as_deref(), display_names);
     let game_category_id = game_category_id(clip.game_name.as_deref(), display_names);
     let game_icon_url = game_icon_url(clip.game_name.as_deref(), display_names);
@@ -719,7 +676,7 @@ fn clip_detail_response(
         checksum_sha256: clip.checksum_sha256,
         visibility: clip.visibility,
         status: clip.status,
-        public_share_id: clip.public_share_id,
+        public_share_id: share_id,
         public_url,
         view_count: clip.view_count,
         markers,
@@ -862,11 +819,12 @@ fn random_base62_char() -> char {
     }
 }
 
-fn public_url(public_base: &url::Url, share_id: &str) -> Option<String> {
-    Some(crate::config::join_public_path(
-        public_base,
-        &format!("c/{share_id}"),
-    ))
+fn active_share_id(visibility: &str, share_id: Option<String>) -> Option<String> {
+    share_id.filter(|_| matches!(visibility, "public" | "unlisted"))
+}
+
+fn public_url(public_base: &url::Url, share_id: &str) -> String {
+    crate::config::join_public_path(public_base, &format!("c/{share_id}"))
 }
 
 #[cfg(test)]
@@ -952,6 +910,152 @@ mod tests {
             .expect("owned clip");
         assert_eq!(owned_after.status, "ready");
         assert!(owned_after.deleted_at.is_none());
+    }
+
+    async fn public_clip_status(state: &AppState, share_id: &str) -> StatusCode {
+        crate::media::routes()
+            .with_state(state.clone())
+            .oneshot(
+                Request::get(format!("/api/v1/public/clips/{share_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+    }
+
+    async fn assert_visibility_revokes_links(bulk: bool) {
+        let app = test_app().await;
+        let state = &app.state;
+        let owner = insert_user(state, "owner").await;
+        let headers = auth_headers(state, &owner.id).await;
+        let mut legacy = NewClip::new(&owner.id, "Previously shared", "local");
+        legacy.status = "ready".into();
+        legacy.public_share_id = Some("c_legacy".into());
+        let clip = state.repositories.clips.create(&legacy).await.unwrap();
+        let Json(detail) = get_clip(State(state.clone()), headers.clone(), Path(clip.id.clone()))
+            .await
+            .unwrap();
+        assert_eq!(detail.public_share_id, None);
+        assert_eq!(detail.public_url, None);
+
+        let change = |visibility: &str| {
+            let (uri, payload) = if bulk {
+                (
+                    "/api/v1/clips/bulk-visibility".to_string(),
+                    json!({ "ids": [&clip.id], "visibility": visibility }),
+                )
+            } else {
+                (
+                    format!("/api/v1/clips/{}/visibility", clip.id),
+                    json!({ "visibility": visibility }),
+                )
+            };
+            let request = Request::post(uri)
+                .header(header::AUTHORIZATION, &headers[header::AUTHORIZATION])
+                .header(header::CONTENT_TYPE, "application/json")
+                .extension(ClientIp("203.0.113.10".into()))
+                .body(Body::from(payload.to_string()))
+                .unwrap();
+            async move {
+                let response = routes()
+                    .with_state(state.clone())
+                    .oneshot(request)
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let mut body: Value = serde_json::from_slice(&bytes).unwrap();
+                if bulk {
+                    assert_eq!(body["affected"], 1);
+                    body["clips"][0].take()
+                } else {
+                    body
+                }
+            }
+        };
+
+        let shared = change("unlisted").await;
+        let old = shared["public_share_id"].as_str().unwrap();
+        assert_ne!(old, "c_legacy");
+        assert_eq!(
+            public_clip_status(state, "c_legacy").await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(public_clip_status(state, old).await, StatusCode::OK);
+        let public = change("public").await;
+        assert_eq!(public["public_share_id"], old);
+        assert_eq!(public["public_url"], shared["public_url"]);
+        assert_eq!(change("unlisted").await["public_share_id"], old);
+
+        let private = change("private").await;
+        assert_eq!(private["visibility"], "private");
+        assert!(private["public_share_id"].is_null());
+        assert!(private["public_url"].is_null());
+        let stored = state
+            .repositories
+            .clips
+            .get(&clip.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.public_share_id, None);
+        assert_eq!(public_clip_status(state, old).await, StatusCode::NOT_FOUND);
+
+        let (reshared, concurrent) = tokio::join!(change("public"), change("unlisted"));
+        assert_eq!(reshared["visibility"], "public");
+        assert_eq!(concurrent["visibility"], "unlisted");
+        let fresh = reshared["public_share_id"].as_str().unwrap();
+        assert_eq!(concurrent["public_share_id"], fresh);
+        assert_ne!(fresh, old);
+        assert!(reshared["public_url"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("/c/{fresh}")));
+        assert_eq!(public_clip_status(state, old).await, StatusCode::NOT_FOUND);
+        assert_eq!(public_clip_status(state, fresh).await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn single_visibility_keeps_revoked_links_invalid_after_resharing() {
+        assert_visibility_revokes_links(false).await;
+    }
+
+    #[tokio::test]
+    async fn bulk_visibility_keeps_revoked_links_invalid_after_resharing() {
+        assert_visibility_revokes_links(true).await;
+    }
+
+    #[tokio::test]
+    async fn single_visibility_rejects_foreign_clip() {
+        let app = test_app().await;
+        let owner = insert_user(&app.state, "owner").await;
+        let other = insert_user(&app.state, "other").await;
+        let clip = insert_ready_clip(&app.state, &owner.id, "owned").await;
+        let result = update_visibility(
+            State(app.state.clone()),
+            Extension(ClientIp("203.0.113.10".into())),
+            auth_headers(&app.state, &other.id).await,
+            Path(clip.id.clone()),
+            Json(UpdateVisibilityRequest {
+                visibility: "public".into(),
+            }),
+        )
+        .await;
+        assert_eq!(error_status(result), StatusCode::NOT_FOUND);
+        let stored = app
+            .state
+            .repositories
+            .clips
+            .get(&clip.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.visibility, "private");
+        assert_eq!(stored.public_share_id, None);
     }
 
     #[tokio::test]
@@ -1051,6 +1155,7 @@ mod tests {
         let mut ready = NewClip::new(&owner.id, "Ready clip", "local");
         ready.status = "ready".to_string();
         ready.client_clip_id = Some("local-ready".to_string());
+        ready.public_share_id = Some("c_legacy".into());
         ready.source_type = Some("replay".to_string());
         ready.file_size_bytes = Some(200);
         app.state
@@ -1136,6 +1241,7 @@ mod tests {
             Some("local-ready")
         );
         assert_eq!(response.clips[1].source_type.as_deref(), Some("replay"));
+        assert_eq!(response.clips[1].public_url, None);
     }
 
     #[tokio::test]

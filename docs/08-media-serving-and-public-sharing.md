@@ -64,8 +64,9 @@ Each clip has a `visibility` and, when shared, a `public_share_id`.
 
 - Marking a clip public activates a **random** `public_share_id` (§8: `c_` + 22 base62 chars); URL
   form `https://clips.example.com/c/{share_id}`.
-- The public page (no login) shows player, title, game, date, duration. It exposes **no owner
-  metadata, no edit/delete controls.**
+- Viewers see the player, title, description, game, date, duration and public author profile
+  (display name, username and avatar when set). Link previews may include the author's name.
+  Anonymous viewers do not receive the owner's email, private clip ID or editing permissions.
 - Public clips appear in the anonymous public library; unlisted clips remain link-only and never
   appear in discovery views.
 - Public game discovery aggregates by canonical category. Its opaque category ID can be supplied
@@ -73,7 +74,11 @@ Each clip has a `visibility` and, when shared, a `public_share_id`.
   an administrator merge.
 - Reverting to private makes the public page return **404 (not 403)** for anonymous users — 403 would
   confirm the clip exists.
-- Public links are **stable until revoked**; expiring links are a future feature.
+- Switching between public and unlisted keeps the same link. **Making a clip private revokes
+  that link permanently.** Sharing it again creates a new link, including after bulk changes.
+- Avatars and SteamGridDB artwork must be PNG, JPEG, WebP or GIF with a matching file signature.
+  Admin previews use the artwork listed for the selected game, artwork type and artwork ID;
+  a client-supplied URL cannot select a different image.
 
 ### Download honesty (§15)
 
@@ -125,7 +130,7 @@ Minimal S3 bucket CORS for presigned cross-origin playback:
 - [x] Random `public_share_id` generator (`c_` + 22 base62); minted on visibility→public, cleared on →private
 - [x] `GET /public/clips` — anonymous discovery list for ready `public` clips only; excludes
       unlisted/private/deleted/processing clips
-- [x] `GET /public/clips/{share_id}` — public page data (player/title/game/date/duration); **no owner metadata, no controls**
+- [x] `GET /public/clips/{share_id}` — clip and public author details; edit access only for the signed-in clip owner
 - [x] `GET /public/clips/{share_id}/media` — public playback; S3 → short-lived presigned GET with `Content-Disposition: inline`, `Content-Type: video/mp4`, `Accept-Ranges`
 - [x] Reverting to private → public endpoints return **404** for anonymous callers
 - [x] Presigned TTL configurable, defaulting short (5–10 min); proxy fallback path available for instant-revocation operators

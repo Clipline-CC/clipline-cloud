@@ -219,6 +219,11 @@ dependence on the consumed multipart upload ID.
 The clip becomes viewable only after `complete` succeeds **and** processing reaches `ready` (doc
 06). `uploaded_at` is stamped **server-side** at this point — never from a client clock.
 
+Upload admission checks the declared `mp4` container. When full-length VOD uploads are disabled,
+`duration_ms` is required and must be **below** the configured threshold. These checks are
+preliminary: the worker probes the stored video before publishing it, using the policy in effect
+at validation time. A successful upload response does not mean the clip passed validation.
+
 ### Limits & defaults that bind here (§20)
 
 Max upload size; allowed containers/MIME types (v1: `mp4` only — Clipline emits MP4); max active
