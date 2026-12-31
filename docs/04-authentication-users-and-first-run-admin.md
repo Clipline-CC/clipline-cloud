@@ -125,6 +125,7 @@ GET    /api/v1/users/{id}
 PATCH  /api/v1/users/{id}
 DELETE /api/v1/users/{id}
 POST   /api/v1/users/{id}/reset-password
+POST   /api/v1/users/{id}/purge
 POST   /api/v1/me/change-password
 ```
 
@@ -133,6 +134,12 @@ POST   /api/v1/me/change-password
 admins can create password setup links for users. Only the owner can reset an admin account.
 If a user's privileges change during reset or purge, reload the user and check their current
 role before retrying. Promoting a user invalidates outstanding reset links.
+
+Purge permanently removes the account and its clips. A successful response means the deletion,
+audit event and storage cleanup requests have committed together. The worker deletes media,
+previews and avatars and aborts outstanding multipart uploads asynchronously. Interrupted work
+resumes after restart; failed operations retry on later cleanup sweeps. Keep the worker running
+until cleanup finishes. Repeating the purge request is not necessary.
 
 ### First-run owner creation (§21)
 

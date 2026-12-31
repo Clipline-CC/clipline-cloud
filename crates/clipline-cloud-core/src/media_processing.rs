@@ -180,9 +180,7 @@ impl MediaProcessor {
         key: &ObjectKey,
         input: &Path,
     ) -> Result<Arc<CachedSource>, MediaProcessingError> {
-        let source = self
-            .staged_source(storage, key, storage.head_object(key).await?)
-            .await?;
+        let source = self.staged_source(storage, key).await?;
         fs::hard_link(source.directory.path().join("source.mp4"), input).await?;
         Ok(source)
     }
@@ -194,11 +192,8 @@ impl MediaProcessor {
         storage: &SharedStorageBackend,
         key: &ObjectKey,
     ) -> Result<String, MediaProcessingError> {
-        Ok(self
-            .staged_source(storage, key, storage.head_object(key).await?)
-            .await?
-            .checksum_sha256
-            .clone())
+        let source = self.staged_source(storage, key).await?;
+        Ok(source.checksum_sha256.clone())
     }
 
     /// Releases the scratch space held for a source no later stage will read.
@@ -245,18 +240,29 @@ impl MediaProcessor {
         &self,
         storage: &SharedStorageBackend,
         key: &ObjectKey,
+    ) -> Result<Arc<CachedSource>, MediaProcessingError> {
+        let source = self
+            .take_or_stage_source(storage, key, storage.head_object(key).await?)
+            .await?;
+        self.cache_source(source.clone()).await;
+        Ok(source)
+    }
+
+    // Check out even cache hits so dropping a pending upload probe releases its scratch lease.
+    async fn take_or_stage_source(
+        &self,
+        storage: &SharedStorageBackend,
+        key: &ObjectKey,
         metadata: ObjectMetadata,
     ) -> Result<Arc<CachedSource>, MediaProcessingError> {
         let version = source_version(&metadata);
         {
             let mut cache = self.source_cache.lock().await;
-            if let Some(index) = cache
-                .iter()
-                .position(|entry| entry.key == key.as_str() && entry.version == version)
-            {
+            if let Some(index) = cache.iter().position(|entry| entry.key == key.as_str()) {
                 let entry = cache.remove(index).expect("cache index");
-                cache.push_back(entry.clone());
-                return Ok(entry);
+                if entry.version == version {
+                    return Ok(entry);
+                }
             }
         }
         // Network downloads run outside the cache lock so another owner's
@@ -264,15 +270,13 @@ impl MediaProcessor {
         let directory = ScratchDir::create().await?;
         let cached = directory.path().join("source.mp4");
         let checksum_sha256 = stage_source_object(storage, key, metadata, &cached).await?;
-        let source = Arc::new(CachedSource {
+        Ok(Arc::new(CachedSource {
             key: key.as_str().into(),
             version,
             checksum_sha256,
             directory,
             mp4_probe: Default::default(),
-        });
-        self.cache_source(source.clone()).await;
-        Ok(source)
+        }))
     }
 
     pub(crate) async fn probe_upload(
@@ -282,7 +286,7 @@ impl MediaProcessor {
         metadata: ObjectMetadata,
         expected_checksum: Option<&str>,
     ) -> Result<ValidatedMediaMetadata, MediaProcessingError> {
-        let source = self.staged_source(storage, key, metadata).await?;
+        let source = self.take_or_stage_source(storage, key, metadata).await?;
         if expected_checksum.is_some_and(|expected| expected != source.checksum_sha256) {
             return Err(MediaProcessingError::Validation(
                 "uploaded object SHA-256 mismatch".into(),
@@ -292,7 +296,9 @@ impl MediaProcessor {
         let input = scratch.path().join("source.mp4");
         fs::hard_link(source.directory.path().join("source.mp4"), &input).await?;
         scratch.prepare_for_sandbox(&self.config).await?;
-        self.probe_staged_mp4(&source, &input).await
+        let probe = self.probe_staged_mp4(&source, &input).await?;
+        self.cache_source(source).await;
+        Ok(probe)
     }
 
     // A probe belongs to these staged bytes, never to a clip ID or storage key alone.
@@ -1654,6 +1660,49 @@ mod tests {
         );
         cleanup_abandoned_scratch().await.unwrap();
         assert!(!scratch.path().exists());
+    }
+
+    #[tokio::test]
+    async fn failed_upload_probe_releases_new_and_reused_scratch() {
+        use clipline_cloud_storage::LocalStorage;
+
+        let temp = tempfile::tempdir().unwrap();
+        let storage: SharedStorageBackend =
+            Arc::new(LocalStorage::new(temp.path().join("objects")));
+        let key = MediaObjectKeys::generate().unwrap().source;
+        let source = temp.path().join("fixture.mp4");
+        fs::write(&source, b"upload").await.unwrap();
+        storage
+            .put_file(&key, &source, PutObjectMetadata::new("video/mp4"))
+            .await
+            .unwrap();
+        let processor = MediaProcessor::new(MediaProcessingConfig {
+            ffprobe_bin: temp.path().join("missing-ffprobe").display().to_string(),
+            ..Default::default()
+        });
+
+        for reuse in [false, true] {
+            let metadata = storage.head_object(&key).await.unwrap();
+            let staged = if reuse {
+                processor.source_checksum(&storage, &key).await.unwrap();
+                Some(
+                    processor.source_cache.lock().await[0]
+                        .directory
+                        .path
+                        .clone(),
+                )
+            } else {
+                None
+            };
+            assert!(matches!(
+                processor.probe_upload(&storage, &key, metadata, None).await,
+                Err(MediaProcessingError::Io(_))
+            ));
+            assert!(processor.source_cache.lock().await.is_empty());
+            if let Some(path) = staged {
+                assert!(!path.exists());
+            }
+        }
     }
 
     #[tokio::test]

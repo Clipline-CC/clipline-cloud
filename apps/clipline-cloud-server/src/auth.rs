@@ -28,8 +28,8 @@ use clipline_cloud_api_types::{
     StatusResponse, UserResponse,
 };
 use clipline_cloud_db::{
-    now_utc, AppSettings, DeviceToken, NewAuditLogEntry, NewDeviceToken, NewInvitationToken,
-    NewResetPasswordToken, NewSession, NewUser, PasswordAttemptAdmission, PurgedClip, PurgedUpload,
+    now_utc, AdminAction, AppSettings, DeviceToken, NewAuditLogEntry, NewDeviceToken,
+    NewInvitationToken, NewResetPasswordToken, NewSession, NewUser, PasswordAttemptAdmission,
     Repositories, Session, User,
 };
 use clipline_cloud_storage::{ObjectKey, ObjectMetadata, PutObjectMetadata, StorageError};
@@ -1469,105 +1469,21 @@ async fn purge_user(
     let settings = state.repositories.settings.get().await?;
     enforce_user_purge_policy(&auth.user, &existing, &settings)?;
 
-    let Some(media) = state
-        .repositories
-        .purge_user_if_current(&existing, settings.owner_user_id.as_deref())
-        .await?
-    else {
-        return Err(ApiError::conflict(
-            "user or owner changed while deleting the account; reload and retry",
-        ));
+    let action = AdminAction {
+        actor: &auth.user,
+        target: &existing,
+        owner_user_id: settings.owner_user_id.as_deref(),
     };
-    for session in media.uploads {
-        abort_upload_session_storage(&state, &session).await;
-    }
-    for clip in media.clips {
-        delete_clip_media_best_effort(&state, &clip).await;
-    }
-    if let Some(avatar_key) = media.avatar_key.as_deref() {
-        if let Ok(key) = ObjectKey::parse(avatar_key) {
-            let _ = state.storage.delete_object(&key).await;
-        }
-    }
-    if let Err(error) = audit_with_ip(
-        &state.repositories,
-        Some(client_ip.as_str()),
-        Some(&auth.user),
-        "user.purged",
-        Some("user"),
-        Some(&id),
-        Some(json!({ "username": existing.username })),
-    )
-    .await
+    if !state
+        .repositories
+        .purge_user_if_current(action, client_ip.as_str())
+        .await?
     {
-        warn!(
-            event = "user.purge_audit_failed",
-            user_id = %id,
-            error = %error.message(),
-        );
+        return Err(ApiError::conflict(
+            "account or permissions changed while deleting the account; reload and retry",
+        ));
     }
     Ok(Json(StatusResponse::ok()))
-}
-
-async fn abort_upload_session_storage(state: &AppState, session: &PurgedUpload) {
-    if session.status == "completed" {
-        return;
-    }
-    let Ok(key) = ObjectKey::parse(&session.storage_key) else {
-        warn!(
-            event = "user.purge_upload_invalid_key",
-            session_id = %session.id,
-            storage_key = %session.storage_key,
-        );
-        return;
-    };
-    let result = if let Some(storage_upload_id) = session.storage_upload_id.as_deref() {
-        state
-            .storage
-            .abort_multipart_upload(storage_upload_id, &key)
-            .await
-    } else {
-        state.storage.delete_object(&key).await
-    };
-    if let Err(error) = result {
-        if !matches!(error, StorageError::NotFound(_)) {
-            warn!(
-                event = "user.purge_upload_storage_failed",
-                session_id = %session.id,
-                error = %error,
-            );
-        }
-    }
-}
-
-async fn delete_clip_media_best_effort(state: &AppState, clip: &PurgedClip) {
-    for key in [
-        clip.storage_key.as_deref(),
-        clip.poster_key.as_deref(),
-        clip.thumbnail_key.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let Ok(parsed) = ObjectKey::parse(key) else {
-            warn!(
-                event = "user.purge_clip_invalid_key",
-                clip_id = %clip.id,
-                storage_key = %key,
-            );
-            continue;
-        };
-        if let Err(error) = state.storage.delete_object(&parsed).await {
-            if !matches!(error, StorageError::NotFound(_)) {
-                warn!(
-                    event = "user.purge_clip_media_failed",
-                    clip_id = %clip.id,
-                    storage_key = %key,
-                    error = %error,
-                );
-            }
-        }
-    }
 }
 
 #[derive(Deserialize)]
@@ -1633,13 +1549,16 @@ async fn reset_password(
         .reset_password_tokens
         .create_if_current(
             &NewResetPasswordToken::new(&id, hash_token(&raw_token), expires_at),
-            &target_user,
-            settings.owner_user_id.as_deref(),
+            AdminAction {
+                actor: &auth.user,
+                target: &target_user,
+                owner_user_id: settings.owner_user_id.as_deref(),
+            },
         )
         .await?
     {
         return Err(ApiError::conflict(
-            "user or owner changed while issuing a reset link; reload and retry",
+            "account or permissions changed while issuing a reset link; reload and retry",
         ));
     }
     audit_with_ip(

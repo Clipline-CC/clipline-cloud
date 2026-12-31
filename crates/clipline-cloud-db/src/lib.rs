@@ -544,6 +544,7 @@ mod tests {
                 "invitation_tokens",
                 "jobs",
                 "maintenance_cursors",
+                "purge_cleanup",
                 "reset_password_tokens",
                 "sessions",
                 "upload_part_claims",

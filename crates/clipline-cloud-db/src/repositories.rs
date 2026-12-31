@@ -613,26 +613,27 @@ impl AppSettingsRepository {
     }
 }
 
-pub struct PurgedUserMedia {
-    pub uploads: Vec<PurgedUpload>,
-    pub clips: Vec<PurgedClip>,
-    pub avatar_key: Option<String>,
+#[derive(Clone, Copy)]
+pub struct AdminAction<'a> {
+    pub actor: &'a User,
+    pub target: &'a User,
+    pub owner_user_id: Option<&'a str>,
+}
+
+impl AdminAction<'_> {
+    fn authorized(&self) -> bool {
+        !self.actor.is_disabled
+            && (self.owner_user_id == Some(self.actor.id.as_str())
+                || (matches!(self.actor.role.as_str(), "admin" | "owner")
+                    && self.owner_user_id != Some(self.target.id.as_str())
+                    && self.target.role == "user"))
+    }
 }
 
 #[derive(sqlx::FromRow)]
-pub struct PurgedUpload {
-    pub id: String,
-    pub status: String,
+pub struct PurgeCleanup {
     pub storage_key: String,
-    pub storage_upload_id: Option<String>,
-}
-
-#[derive(sqlx::FromRow)]
-pub struct PurgedClip {
-    pub id: String,
-    pub storage_key: Option<String>,
-    pub poster_key: Option<String>,
-    pub thumbnail_key: Option<String>,
+    pub upload_id: Option<String>,
 }
 
 #[derive(Clone)]
@@ -2865,6 +2866,42 @@ impl JobRepository {
         Self { database }
     }
 
+    pub async fn due_purge_cleanup(
+        &self,
+        now: DateTime<Utc>,
+        limit: i64,
+    ) -> DbResult<Vec<PurgeCleanup>> {
+        Ok(db_fetch_all!(
+            &self.database,
+            PurgeCleanup,
+            "SELECT storage_key, NULLIF(upload_id, '') AS upload_id FROM purge_cleanup
+             WHERE next_run_at <= ? ORDER BY next_run_at, storage_key, purge_cleanup.upload_id LIMIT ?",
+            [now, limit]
+        )?)
+    }
+
+    pub async fn finish_purge_cleanup(
+        &self,
+        item: &PurgeCleanup,
+        retry_at: Option<DateTime<Utc>>,
+    ) -> DbResult<()> {
+        let upload_id = item.upload_id.as_deref().unwrap_or_default();
+        if let Some(next_run_at) = retry_at {
+            db_execute!(
+                &self.database,
+                "UPDATE purge_cleanup SET next_run_at = ? WHERE storage_key = ? AND upload_id = ?",
+                [next_run_at, &item.storage_key, upload_id]
+            )?;
+        } else {
+            db_execute!(
+                &self.database,
+                "DELETE FROM purge_cleanup WHERE storage_key = ? AND upload_id = ?",
+                [&item.storage_key, upload_id]
+            )?;
+        }
+        Ok(())
+    }
+
     pub async fn sweep_cursor(&self, name: &str) -> DbResult<Option<String>> {
         Ok(db_fetch_optional!(
             &self.database,
@@ -3179,8 +3216,11 @@ impl JobRepository {
         runner_id: &str,
         attempts: i64,
         last_error: &str,
+        upload_rejection: Option<&str>,
     ) -> DbResult<bool> {
         let now = now_utc();
+        let failure_reason = upload_rejection
+            .unwrap_or("uploaded object could not be validated after maximum attempts");
         match &self.database {
             Database::Sqlite(pool) => {
                 let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -3191,8 +3231,12 @@ impl JobRepository {
                 };
                 if kind == "validate_object" {
                     if let Some(clip_id) = target {
-                        sqlx::query("UPDATE clips SET status = 'failed', updated_at = ? WHERE id = ? AND deleted_at IS NULL AND status <> 'deleted'").bind(now).bind(&clip_id).execute(&mut *tx).await?;
-                        sqlx::query("UPDATE upload_sessions SET status = 'failed', failed_at = ?, updated_at = ?, failure_reason = 'uploaded object could not be validated after maximum attempts' WHERE clip_id = ? AND status <> 'aborted'").bind(now).bind(now).bind(&clip_id).execute(&mut *tx).await?;
+                        let failed = sqlx::query("UPDATE clips SET status = 'failed', updated_at = ? WHERE id = ? AND deleted_at IS NULL AND status IN ('created','uploading','processing')")
+                            .bind(now).bind(&clip_id).execute(&mut *tx).await?;
+                        if failed.rows_affected() > 0 {
+                            sqlx::query("UPDATE upload_sessions SET status = 'failed', failed_at = ?, updated_at = ?, failure_reason = ? WHERE clip_id = ? AND status NOT IN ('aborted','failed')")
+                                .bind(now).bind(now).bind(failure_reason).bind(&clip_id).execute(&mut *tx).await?;
+                        }
                     }
                 }
                 tx.commit().await?;
@@ -3206,8 +3250,12 @@ impl JobRepository {
                 };
                 if kind == "validate_object" {
                     if let Some(clip_id) = target {
-                        sqlx::query("UPDATE clips SET status = 'failed', updated_at = $1 WHERE id = $2 AND deleted_at IS NULL AND status <> 'deleted'").bind(now).bind(&clip_id).execute(&mut *tx).await?;
-                        sqlx::query("UPDATE upload_sessions SET status = 'failed', failed_at = $1, updated_at = $2, failure_reason = 'uploaded object could not be validated after maximum attempts' WHERE clip_id = $3 AND status <> 'aborted'").bind(now).bind(now).bind(&clip_id).execute(&mut *tx).await?;
+                        let failed = sqlx::query("UPDATE clips SET status = 'failed', updated_at = $1 WHERE id = $2 AND deleted_at IS NULL AND status IN ('created','uploading','processing')")
+                            .bind(now).bind(&clip_id).execute(&mut *tx).await?;
+                        if failed.rows_affected() > 0 {
+                            sqlx::query("UPDATE upload_sessions SET status = 'failed', failed_at = $1, updated_at = $2, failure_reason = $3 WHERE clip_id = $4 AND status NOT IN ('aborted','failed')")
+                                .bind(now).bind(now).bind(failure_reason).bind(&clip_id).execute(&mut *tx).await?;
+                        }
                     }
                 }
                 tx.commit().await?;
@@ -3379,27 +3427,24 @@ impl ResetPasswordTokenRepository {
     pub async fn create_if_current(
         &self,
         new: &NewResetPasswordToken,
-        target: &User,
-        owner_user_id: Option<&str>,
+        action: AdminAction<'_>,
     ) -> DbResult<bool> {
-        if new.user_id != target.id {
+        if new.user_id != action.target.id || !action.authorized() {
             return Ok(false);
         }
-        self.issue(new, Some((target, owner_user_id))).await
+        self.issue(new, Some(action)).await
     }
 
     async fn issue(
         &self,
         new: &NewResetPasswordToken,
-        authorization: Option<(&User, Option<&str>)>,
+        authorization: Option<AdminAction<'_>>,
     ) -> DbResult<bool> {
         match &self.database {
             Database::Sqlite(pool) => {
                 let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
-                if let Some((target, owner)) = authorization {
-                    if !transactions::admin_target_current_sqlite(&mut transaction, target, owner)
-                        .await?
-                    {
+                if let Some(action) = authorization {
+                    if !transactions::admin_action_current_sqlite(&mut transaction, action).await? {
                         return Ok(false);
                     }
                 }
@@ -3411,10 +3456,8 @@ impl ResetPasswordTokenRepository {
             }
             Database::Postgres(pool) => {
                 let mut transaction = pool.begin().await?;
-                if let Some((target, owner)) = authorization {
-                    if !transactions::lock_admin_target_postgres(&mut transaction, target, owner)
-                        .await?
-                    {
+                if let Some(action) = authorization {
+                    if !transactions::lock_admin_action_postgres(&mut transaction, action).await? {
                         return Ok(false);
                     }
                 } else {

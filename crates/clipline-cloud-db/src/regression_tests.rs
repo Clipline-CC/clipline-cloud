@@ -383,11 +383,9 @@ async fn admin_reset_and_purge_reject_a_target_promoted_after_authorization() {
             .await
             .unwrap();
         let owner = repos.settings.get().await.unwrap().owner_user_id;
-        let clip = repos
-            .clips
-            .create(&NewClip::new(&target.id, "retained", "local"))
-            .await
-            .unwrap();
+        let mut clip = NewClip::new(&target.id, "retained", "local");
+        clip.storage_key = Some("retained.mp4".into());
+        let clip = repos.clips.create(&clip).await.unwrap();
         assert!(repos
             .update_user_if_current(&target, None, "admin", false, None)
             .await
@@ -400,16 +398,31 @@ async fn admin_reset_and_purge_reject_a_target_promoted_after_authorization() {
             .await
             .unwrap();
         let stale = NewResetPasswordToken::new(&target.id, "stale", expires);
+        let actor = repos
+            .users
+            .create(&NewUser::new("actor", "hash", "admin"))
+            .await
+            .unwrap();
+        let action = AdminAction {
+            actor: &actor,
+            target: &target,
+            owner_user_id: owner.as_deref(),
+        };
         assert!(!repos
             .reset_password_tokens
-            .create_if_current(&stale, &target, owner.as_deref())
+            .create_if_current(&stale, action)
+            .await
+            .unwrap());
+        assert!(!repos
+            .purge_user_if_current(action, "192.0.2.1")
             .await
             .unwrap());
         assert!(repos
-            .purge_user_if_current(&target, owner.as_deref())
+            .jobs
+            .due_purge_cleanup(now_utc(), 10)
             .await
             .unwrap()
-            .is_none());
+            .is_empty());
 
         let promoted = repos.users.get(&target.id).await.unwrap().unwrap();
         assert_eq!(promoted.role, "admin");
@@ -429,6 +442,58 @@ async fn admin_reset_and_purge_reject_a_target_promoted_after_authorization() {
 }
 
 #[tokio::test]
+async fn revoked_admin_cannot_purge_or_replace_an_existing_reset_link() {
+    let (_directory, databases) = backends().await;
+    for database in databases {
+        let repos = Repositories::new(database);
+        let target = repos
+            .users
+            .create(&NewUser::new("target", "hash", "user"))
+            .await
+            .unwrap();
+        let expires = now_utc() + Duration::hours(1);
+        let prior = NewResetPasswordToken::new(&target.id, "original", expires);
+        repos.reset_password_tokens.create(&prior).await.unwrap();
+        for (name, role, disabled) in [("demoted", "user", false), ("disabled", "admin", true)] {
+            let actor = repos
+                .users
+                .create(&NewUser::new(name, "hash", "admin"))
+                .await
+                .unwrap();
+            let action = AdminAction {
+                actor: &actor,
+                target: &target,
+                owner_user_id: None,
+            };
+            assert!(repos
+                .update_user_if_current(&actor, None, role, disabled, None)
+                .await
+                .unwrap());
+            let stale = NewResetPasswordToken::new(&target.id, name, expires);
+            assert!(!repos
+                .reset_password_tokens
+                .create_if_current(&stale, action)
+                .await
+                .unwrap());
+            assert!(!repos
+                .purge_user_if_current(action, "192.0.2.1")
+                .await
+                .unwrap());
+            assert!(repos
+                .reset_password_tokens
+                .get(&stale.id)
+                .await
+                .unwrap()
+                .is_none());
+        }
+        assert!(repos
+            .redeem_reset_password_token(&prior.id, &target.id, "new", now_utc())
+            .await
+            .unwrap());
+    }
+}
+
+#[tokio::test]
 async fn promotion_after_admin_reset_revokes_it_and_after_purge_cannot_restore_user() {
     let (_directory, databases) = backends().await;
     for database in databases {
@@ -439,11 +504,21 @@ async fn promotion_after_admin_reset_revokes_it_and_after_purge_cannot_restore_u
             .create(&NewUser::new("reset-first", "hash", "user"))
             .await
             .unwrap();
+        let actor = repos
+            .users
+            .create(&NewUser::new("actor", "hash", "admin"))
+            .await
+            .unwrap();
+        let action = AdminAction {
+            actor: &actor,
+            target: &target,
+            owner_user_id: owner.as_deref(),
+        };
         let expires = now_utc() + Duration::hours(1);
         let token = NewResetPasswordToken::new(&target.id, "reset", expires);
         assert!(repos
             .reset_password_tokens
-            .create_if_current(&token, &target, owner.as_deref())
+            .create_if_current(&token, action)
             .await
             .unwrap());
         assert!(repos
@@ -455,28 +530,71 @@ async fn promotion_after_admin_reset_revokes_it_and_after_purge_cannot_restore_u
             .await
             .unwrap());
 
-        let target = repos
-            .users
-            .create(&NewUser::new("purge-first", "hash", "user"))
-            .await
-            .unwrap();
+        let mut user = NewUser::new("purge-first", "hash", "user");
+        user.avatar_key = Some("avatar.png".into());
+        let target = repos.users.create(&user).await.unwrap();
         let mut clip = NewClip::new(&target.id, "removed", "local");
         clip.storage_key = Some("clip.mp4".into());
+        clip.poster_key = Some("poster.jpg".into());
+        clip.thumbnail_key = Some("thumb.jpg".into());
         let clip = repos.clips.create(&clip).await.unwrap();
-        let upload = repos
-            .upload_sessions
-            .create(&NewUploadSession::new(
-                &clip.id, &target.id, 10, "part", expires,
-            ))
+        let mut upload = NewUploadSession::new(&clip.id, &target.id, 10, "clip.mp4", expires);
+        upload.storage_upload_id = Some("active".into());
+        let upload = repos.upload_sessions.create(&upload).await.unwrap();
+        let purge = AdminAction {
+            target: &target,
+            ..action
+        };
+        assert!(repos
+            .purge_user_if_current(purge, "192.0.2.1")
+            .await
+            .unwrap());
+        let items = repos.jobs.due_purge_cleanup(now_utc(), 10).await.unwrap();
+        assert_eq!(
+            items
+                .iter()
+                .map(|i| (i.storage_key.as_str(), i.upload_id.as_deref()))
+                .collect::<Vec<_>>(),
+            [
+                ("avatar.png", None),
+                ("clip.mp4", None),
+                ("clip.mp4", Some("active")),
+                ("poster.jpg", None),
+                ("thumb.jpg", None)
+            ]
+        );
+        let audit = repos.audit_log.list_recent(1).await.unwrap().pop().unwrap();
+        assert_eq!(audit.action, "user.purged");
+        assert_eq!(audit.actor_user_id.as_deref(), Some(actor.id.as_str()));
+        assert_eq!(audit.target_id.as_deref(), Some(target.id.as_str()));
+        repos
+            .jobs
+            .finish_purge_cleanup(&items[0], Some(expires))
             .await
             .unwrap();
-        let media = repos
-            .purge_user_if_current(&target, owner.as_deref())
+        repos
+            .jobs
+            .finish_purge_cleanup(&items[1], None)
             .await
-            .unwrap()
             .unwrap();
-        assert_eq!(media.clips[0].storage_key.as_deref(), Some("clip.mp4"));
-        assert_eq!(media.uploads[0].storage_key, "part");
+        assert_eq!(
+            repos
+                .jobs
+                .due_purge_cleanup(now_utc(), 10)
+                .await
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(
+            repos
+                .jobs
+                .due_purge_cleanup(expires, 10)
+                .await
+                .unwrap()
+                .len(),
+            4
+        );
         assert!(!repos
             .update_user_if_current(&target, None, "admin", false, None)
             .await
@@ -511,9 +629,14 @@ async fn owner_transfer_invalidates_admin_authorization_without_a_role_change() 
         let owner = Some(actor.id.as_str());
         let expires = now_utc() + Duration::hours(1);
         let prior = NewResetPasswordToken::new(&target.id, "prior", expires);
+        let action = AdminAction {
+            actor: &actor,
+            target: &target,
+            owner_user_id: owner,
+        };
         assert!(repos
             .reset_password_tokens
-            .create_if_current(&prior, &target, owner)
+            .create_if_current(&prior, action)
             .await
             .unwrap());
         repos.settings.set_owner_user_id(&target.id).await.unwrap();
@@ -524,14 +647,13 @@ async fn owner_transfer_invalidates_admin_authorization_without_a_role_change() 
         let token = NewResetPasswordToken::new(&target.id, "stale", expires);
         assert!(!repos
             .reset_password_tokens
-            .create_if_current(&token, &target, owner)
+            .create_if_current(&token, action)
             .await
             .unwrap());
-        assert!(repos
-            .purge_user_if_current(&target, owner)
+        assert!(!repos
+            .purge_user_if_current(action, "192.0.2.1")
             .await
-            .unwrap()
-            .is_none());
+            .unwrap());
         assert!(repos
             .reset_password_tokens
             .get(&token.id)
@@ -550,7 +672,14 @@ async fn owner_transfer_invalidates_admin_authorization_without_a_role_change() 
         let current = Some(target.id.as_str());
         assert!(repos
             .reset_password_tokens
-            .create_if_current(&token, &target, current)
+            .create_if_current(
+                &token,
+                AdminAction {
+                    actor: &target,
+                    target: &target,
+                    owner_user_id: current
+                }
+            )
             .await
             .unwrap());
         repos.settings.set_owner_user_id(&target.id).await.unwrap();
@@ -711,23 +840,27 @@ async fn part_writes_and_terminal_upload_states_are_consistent() {
             .unwrap();
         assert!(repos
             .jobs
-            .mark_dead_if_locked(&job.id, "runner", 1, "invalid object")
+            .mark_dead_if_locked(
+                &job.id,
+                "runner",
+                1,
+                "invalid object",
+                Some("invalid object")
+            )
             .await
             .unwrap());
         assert_eq!(
             repos.clips.get(&clip.id).await.unwrap().unwrap().status,
             "failed"
         );
-        assert_eq!(
-            repos
-                .upload_sessions
-                .get(&session.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .status,
-            "failed"
-        );
+        let session = repos
+            .upload_sessions
+            .get(&session.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.status, "failed");
+        assert_eq!(session.failure_reason.as_deref(), Some("invalid object"));
         assert_eq!(
             repos.abort_upload(&session.id, &clip.id).await.unwrap(),
             AbortUploadOutcome::Aborted
